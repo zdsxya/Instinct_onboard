@@ -1,0 +1,226 @@
+"""Export the saved single-command Navigation policy without changing training code."""
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import shutil
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+import torch
+import yaml
+from instinct_rl.modules import EmpiricalNormalization, EncoderActorCritic
+
+from instinct_onboard.robot_cfgs import G1_29Dof_TorsoBase_MJ
+
+
+def sha256(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class NavigationPolicy(torch.nn.Module):
+    """Keep the saved normalizer before the encoder, exactly as in training inference."""
+
+    def __init__(self, policy, normalizer):
+        super().__init__()
+        self.policy = policy
+        self.normalizer = normalizer
+
+    def forward(self, observation):
+        return self.policy.act_inference(self.normalizer(observation))
+
+
+def load_policy(checkpoint):
+    run = checkpoint.parent
+    env = yaml.safe_load((run / "params/env.yaml").read_text())
+    agent = yaml.safe_load((run / "params/agent.yaml").read_text())
+    terms = env["observations"]["policy"]["terms"]
+    if list(terms) != ["velocity_commands", "depth_image", "proprio"]:
+        raise ValueError("Expected Navigation observation order: command, depth, proprio.")
+    if terms["velocity_commands"]["history_length"] not in (0, 1) or terms["proprio"]["history_length"] != 10:
+        raise ValueError("This exporter requires current commands and ten complete proprioceptive frames.")
+    if terms["proprio"]["func"] != "instinct_mj.tasks.navigation.mdp:proprio":
+        raise ValueError("Expected Navigation proprioception.")
+    if any(terms[name]["scale"] is not None or terms[name]["clip"] is not None for name in terms):
+        raise ValueError("Unexpected observation scaling/clipping; verify the deployment contract first.")
+    policy_cfg = copy.deepcopy(agent["policy"])
+    if policy_cfg.pop("class_name") != "EncoderActorCritic":
+        raise ValueError("Expected Navigation EncoderActorCritic.")
+    formats = {
+        "policy": {"velocity_commands": (3,), "depth_image": (8, 18, 32), "proprio": (930,)},
+        "critic": {"proprio": (93,)},
+    }
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    policy = EncoderActorCritic(formats, 29, **policy_cfg)
+    policy.load_state_dict(state["model_state_dict"], strict=True)
+    norm_cfg = copy.deepcopy(agent["normalizers"]["policy"])
+    if norm_cfg.pop("class_name") != "EmpiricalNormalization":
+        raise ValueError("Expected saved empirical observation normalization.")
+    normalizer = EmpiricalNormalization(5541, **norm_cfg)
+    normalizer.load_state_dict(state["policy_normalizer_state_dict"], strict=True)
+    return NavigationPolicy(policy, normalizer).eval(), env, agent, state["iter"]
+
+
+def build_configuration(env, robot_mjcf):
+    """Translate saved robot/camera fields into the existing onboard configuration format."""
+    joints = [j.attrib["name"] for j in ET.parse(robot_mjcf).findall(".//worldbody//joint") if j.get("type") != "free"]
+    if joints != G1_29Dof_TorsoBase_MJ.sim_joint_names:
+        raise ValueError("Training MJCF order does not match G1_29Dof_TorsoBase_MJ.")
+    robot = env["scene"]["entities"]["robot"]
+    if robot["sort_actuators"]:
+        raise ValueError("Expected native MJCF actuator order.")
+    actions = copy.deepcopy(env["actions"])
+    if list(actions) != ["joint_pos"] or actions["joint_pos"]["actuator_names"] != [".*"]:
+        raise ValueError("Expected a full-joint position policy.")
+    action = actions["joint_pos"]
+    action.update(class_type="JointPositionAction", asset_name=action.pop("entity_name"))
+    action["joint_names"] = action.pop("actuator_names")
+    actuators, effort = {}, np.zeros(29)
+    for index, source in enumerate(robot["articulation"]["actuators"]):
+        actuators[f"pd_{index}"] = {
+            "class_type": "BuiltinPdActuator",
+            "joint_names_expr": source["target_names_expr"],
+            "stiffness": source["stiffness"],
+            "damping": source["damping"],
+            "effort_limit": source["effort_limit"],
+        }
+        for i, name in enumerate(joints):
+            if any(re.fullmatch(pattern, name) for pattern in source["target_names_expr"]):
+                if effort[i] != 0:
+                    raise ValueError(f"Multiple actuators configured for {name}.")
+                effort[i] = source["effort_limit"]
+    if np.any(effort <= 0):
+        raise ValueError("Incomplete actuator limits.")
+    dt = float(env["sim"]["mujoco"]["timestep"]) * env["decimation"]
+    if not np.isclose(dt, 0.02):
+        raise ValueError("Expected the Navigation 20 ms policy period.")
+    camera = copy.deepcopy(next(s for s in env["scene"]["sensors"] if s["name"] == "camera"))
+    camera["pattern_cfg"] = camera.pop("pattern")
+    camera["update_period"] = camera["update_period"] or dt
+    noise = camera["noise_pipeline"]
+    if (camera["pattern_cfg"]["height"], camera["pattern_cfg"]["width"]) != (36, 64):
+        raise ValueError("Expected a 64x36 training camera.")
+    if (
+        noise["crop_and_resize"]["crop_region"] != [18, 0, 16, 16]
+        or noise["crop_and_resize"]["resize_shape"] is not None
+    ):
+        raise ValueError("Expected Navigation crop to 32x18.")
+    # Deployment uses measured camera data, without adding training-only corruption or latency.
+    noise.pop("depth_randomization", None)
+    terms = copy.deepcopy(env["observations"]["policy"]["terms"])
+    depth = terms["depth_image"]["params"]
+    if depth["num_output_frames"] != 8 or depth["history_skip_frames"] != 5:
+        raise ValueError("Expected eight depth frames sampled every five policy ticks.")
+    terms["velocity_commands"]["func"] = "base_velocity_cmd"
+    terms["depth_image"]["func"] = "delayed_visualizable_image"
+    depth["delayed_frame_ranges"] = [0, 0]
+    for term in terms.values():
+        term["noise"] = None
+    deployment = {
+        "source": "InstinctMJ",
+        "task": "navigation",
+        "robot_class_name": "G1_29Dof_TorsoBase_MJ",
+        "control_dt": dt,
+        "effort_limits": effort.tolist(),
+    }
+    return {
+        "deployment": deployment,
+        "scene": {"robot": {"init_state": robot["init_state"], "actuators": actuators}, "camera": camera},
+        "observations": {"policy": terms},
+        "actions": actions,
+    }, joints
+
+
+def verify_export(model, exported):
+    """Compare ONNX against the original normalized PyTorch inference on raw observations."""
+    onnx.checker.check_model(str(exported / "policy.onnx"))
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    session = ort.InferenceSession(
+        str(exported / "policy.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
+    )
+    rng = np.random.default_rng(29000)
+    observations, actions, max_error = [], [], 0.0
+    with torch.inference_mode():
+        for i in range(64):
+            observation = rng.normal(0, 0.3, (1, 5541)).astype(np.float32)
+            observation[:, :3] = rng.uniform([-0.5, -0.25, -1], [1, 0.25, 1], (1, 3))
+            observation[:, 3:4611] = rng.uniform(0, 1, (1, 4608))
+            observation[:, 4611:].reshape(1, 10, 93)[:, :, :3] = [0, 0, -1]
+            if i < 2:
+                observation[:, 3:4611] = i
+            expected = model(torch.from_numpy(observation)).numpy()
+            actual = session.run(None, {"observation": observation})[0]
+            np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
+            max_error = max(max_error, float(np.max(np.abs(actual - expected))))
+            observations.append(observation[0])
+            actions.append(expected[0])
+    np.savez_compressed(exported / "verification_inputs.npz", observations=observations, actions=actions)
+    return {"samples": 64, "max_action_abs_error": max_error, "atol": 1e-4, "rtol": 1e-4}
+
+
+def export(checkpoint, output_dir, robot_mjcf):
+    checkpoint, output_dir = checkpoint.resolve(), output_dir.resolve()
+    if output_dir == checkpoint.parent or output_dir in checkpoint.parents or checkpoint.parent in output_dir.parents:
+        raise ValueError("The output directory must be separate from the training run.")
+    model, env, agent, iteration = load_policy(checkpoint)
+    config, joints = build_configuration(env, robot_mjcf)
+    exported = output_dir / "exported"
+    exported.mkdir(parents=True, exist_ok=True)
+    with torch.inference_mode():
+        torch.onnx.export(
+            model,
+            torch.zeros(1, 5541),
+            str(exported / "policy.onnx"),
+            input_names=["observation"],
+            output_names=["action"],
+            opset_version=17,
+            dynamo=False,
+        )
+    verification = verify_export(model, exported)
+    metadata = {
+        "format": "instinct_mj_navigation_v1",
+        "checkpoint": str(checkpoint),
+        "checkpoint_sha256": sha256(checkpoint),
+        "checkpoint_iteration": int(iteration),
+        "training_env_sha256": sha256(checkpoint.parent / "params/env.yaml"),
+        "training_agent_sha256": sha256(checkpoint.parent / "params/agent.yaml"),
+        "robot_mjcf_sha256": sha256(robot_mjcf),
+        "joint_names": joints,
+        "raw_observation_dim": 5541,
+        "actor_input_dim": 965,
+        "command_frames": 1,
+        "proprio_frames": 10,
+        "proprio_frame_order": ["projected_gravity", "base_ang_vel", "joint_pos_rel", "joint_vel", "last_action"],
+        "depth_shape": [8, 18, 32],
+        "depth_frame_offsets": [35, 30, 25, 20, 15, 10, 5, 0],
+        "normalization": "EmpiricalNormalization embedded before depth encoder and actor",
+        "normalization_eps": model.normalizer.eps,
+        "verification": verification,
+    }
+    (exported / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    (output_dir / "params").mkdir(exist_ok=True)
+    (output_dir / "params/env.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+    (output_dir / "params/agent.yaml").write_text(yaml.safe_dump(agent, sort_keys=False))
+    source = output_dir / "source"
+    source.mkdir(exist_ok=True)
+    for name in ("env.yaml", "agent.yaml"):
+        shutil.copy2(checkpoint.parent / "params" / name, source / name)
+    shutil.copy2(robot_mjcf, source / robot_mjcf.name)
+    print(json.dumps({"output_dir": str(output_dir), "verification": verification}, indent=2))
+    return metadata
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--robot-mjcf", type=Path, required=True)
+    args = parser.parse_args()
+    export(args.checkpoint, args.output_dir, args.robot_mjcf)

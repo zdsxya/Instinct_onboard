@@ -1,5 +1,7 @@
 # Instinct Onboard
 
+> 📄 中文版本：[README_ZH.md](README_ZH.md)
+
 This is the onboard code for Project Instinct. Dsgiend for supporting the inference of the network on different robot manufacturing platforms.
 
 ***NOTE*** Current projects are only tested on Ubuntu 22.04 and ROS2 Humble with Unitree G1's Jetson Orin NX, 29Dof version.
