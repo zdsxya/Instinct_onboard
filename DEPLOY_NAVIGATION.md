@@ -20,7 +20,7 @@ cd /home/aaa/instinct_onboard
 
 ## 传输与启动（G1）
 
-部署包位于被 Git 忽略的 `models/`，需单独传输。替换 `USER` 和 `G1_IP`：
+部署包已随代码保存在 `models/` 中，克隆仓库即可获取。也可将本地代码与模型一起传输到 G1；替换 `USER` 和 `G1_IP`：
 
 ```bash
 rsync -az --exclude='.git' --exclude='.venv' --exclude='__pycache__' \

@@ -37,7 +37,7 @@ python -m pip install --no-deps -e .
 
 ### 模型文件
 
-Git 仓库不包含 `models/` 中的权重，克隆后需单独复制已导出的部署包。默认 Parkour 目录至少需要：
+Git 仓库已包含 `models/` 中的 Parkour 和 Navigation 部署包，克隆后即可使用对应的默认启动脚本。默认 Parkour 目录至少需要：
 
 ```text
 models/g1_parkour_2026-09-09_10-30-48_50000/

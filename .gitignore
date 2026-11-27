@@ -205,5 +205,4 @@ build/
 .DS_Store
 .vscode/
 rosbags
-models
 instinct-venv

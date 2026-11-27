@@ -1,0 +1,146 @@
+--- git status ---
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   src/instinct_mj/motion_reference/motion_reference_cfg.py
+	modified:   src/instinct_mj/tasks/parkour/config/g1/g1_parkour_target_amp_cfg.py
+	modified:   src/instinct_mj/tasks/parkour/config/parkour_env_cfg.py
+	modified:   src/instinct_mj/terrains/height_field/hf_terrains_cfg.py
+	modified:   src/instinct_mj/terrains/terrain_generator_cfg.py
+	modified:   src/instinct_mj/terrains/trimesh/mesh_terrains_cfg.py
+
+no changes added to commit (use "git add" and/or "git commit -a") 
+
+
+--- git diff ---
+diff --git a/src/instinct_mj/motion_reference/motion_reference_cfg.py b/src/instinct_mj/motion_reference/motion_reference_cfg.py
+index f6cb59b..0decb22 100644
+--- a/src/instinct_mj/motion_reference/motion_reference_cfg.py
++++ b/src/instinct_mj/motion_reference/motion_reference_cfg.py
+@@ -109,7 +109,7 @@ class MotionReferenceManagerCfg(SensorCfg):
+     ### Data Augmentation ###
+     symmetric_augmentation_joint_mapping: Sequence[int] | None = None
+     """ the joint indices to augment the motion data symmetrically. """
+-    symmetric_augmentation_joint_reverse_buf: Sequence | None = None
++    symmetric_augmentation_joint_reverse_buf: Sequence[int] | None = None
+     """ the joint indices to augment the motion data symmetrically,
+         If None, no symmetric augmentation is performed.
+     """
+diff --git a/src/instinct_mj/tasks/parkour/config/g1/g1_parkour_target_amp_cfg.py b/src/instinct_mj/tasks/parkour/config/g1/g1_parkour_target_amp_cfg.py
+index 2c3b41c..17a4f3a 100644
+--- a/src/instinct_mj/tasks/parkour/config/g1/g1_parkour_target_amp_cfg.py
++++ b/src/instinct_mj/tasks/parkour/config/g1/g1_parkour_target_amp_cfg.py
+@@ -67,7 +67,7 @@ __file_dir__ = os.path.dirname(os.path.realpath(__file__))
+ # Keep `filtered_motion_selection_filepath` under this directory unless you point it elsewhere.
+ # Example:
+ # _PARKOUR_DATASET_DIR = os.path.expanduser("~/your/path/to/parkour_motion_reference")
+-_PARKOUR_DATASET_DIR = os.path.expanduser("~/Xyk/Datasets/data&model/parkour_motion_reference")
++_PARKOUR_DATASET_DIR = os.path.expanduser("~/instinctlab/Datasets/data&model/parkour_motion_reference")
+ 
+ # ---------------------------------------------------------------------------
+ # Motion reference configs
+diff --git a/src/instinct_mj/tasks/parkour/config/parkour_env_cfg.py b/src/instinct_mj/tasks/parkour/config/parkour_env_cfg.py
+index d97d049..4b22acd 100644
+--- a/src/instinct_mj/tasks/parkour/config/parkour_env_cfg.py
++++ b/src/instinct_mj/tasks/parkour/config/parkour_env_cfg.py
+@@ -3,7 +3,6 @@ from __future__ import annotations
+ import copy
+ 
+ import mujoco
+-from mjlab.terrains import FlatPatchSamplingCfg
+ from mjlab.utils.spec_config import MaterialCfg, TextureCfg
+ 
+ from instinct_mj.terrains.height_field.hf_terrains_cfg import (
+@@ -15,7 +14,10 @@ from instinct_mj.terrains.height_field.hf_terrains_cfg import (
+     PerlinSquareGapTerrainCfg,
+ )
+ from instinct_mj.terrains.trimesh import PerlinMeshRandomMultiBoxTerrainCfg
+-from instinct_mj.terrains.terrain_generator_cfg import FiledTerrainGeneratorCfg
++from instinct_mj.terrains.terrain_generator_cfg import (
++    FiledTerrainGeneratorCfg,
++    MultiRadiusFlatPatchSamplingCfg as FlatPatchSamplingCfg,
++)
+ 
+ # ---------------------------------------------------------------------------
+ # Constants
+@@ -31,7 +33,7 @@ ROUGH_TERRAINS_CFG = FiledTerrainGeneratorCfg(
+     border_width=3.0,
+     num_rows=10,
+     num_cols=20,
+-    horizontal_scale=0.05,
++    horizontal_scale=0.1,
+     vertical_scale=0.005,
+     slope_threshold=1.0,
+     curriculum=True,
+@@ -227,7 +229,7 @@ ROUGH_TERRAINS_CFG = FiledTerrainGeneratorCfg(
+         ),
+         "mesh_boxes": PerlinMeshRandomMultiBoxTerrainCfg(
+             proportion=0.10,
+-            box_height_mean=[0.1, 0.4],
++            box_height_mean=(0.1, 0.4),
+             box_height_range=0.05,
+             box_length_mean=0.4,
+             box_length_range=0.1,
+diff --git a/src/instinct_mj/terrains/height_field/hf_terrains_cfg.py b/src/instinct_mj/terrains/height_field/hf_terrains_cfg.py
+index 9bc71c8..c73856c 100644
+--- a/src/instinct_mj/terrains/height_field/hf_terrains_cfg.py
++++ b/src/instinct_mj/terrains/height_field/hf_terrains_cfg.py
+@@ -6,9 +6,10 @@ from typing import List
+ import mujoco
+ import numpy as np
+ import trimesh
+-from mjlab.terrains.terrain_generator import FlatPatchSamplingCfg, SubTerrainCfg, TerrainGeometry, TerrainOutput
++from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeometry, TerrainOutput
+ from scipy import ndimage
+ 
++from ..terrain_generator_cfg import MultiRadiusFlatPatchSamplingCfg as FlatPatchSamplingCfg
+ from .utils import convert_height_field_to_mesh
+ 
+ 
+diff --git a/src/instinct_mj/terrains/terrain_generator_cfg.py b/src/instinct_mj/terrains/terrain_generator_cfg.py
+index 47481b9..915ef10 100644
+--- a/src/instinct_mj/terrains/terrain_generator_cfg.py
++++ b/src/instinct_mj/terrains/terrain_generator_cfg.py
+@@ -1,11 +1,19 @@
+ from dataclasses import dataclass
+ from typing import Literal
+ 
++from mjlab.terrains import FlatPatchSamplingCfg as FlatPatchSamplingCfgBase
+ from mjlab.terrains import TerrainGeneratorCfg as TerrainGeneratorCfgBase
+ 
+ from .terrain_generator import FiledTerrainGenerator
+ 
+ 
++@dataclass
++class MultiRadiusFlatPatchSamplingCfg(FlatPatchSamplingCfgBase):
++    """Flat-patch sampling config that accepts multiple footprint radii."""
++
++    patch_radius: float | list[float] | tuple[float, ...] = 0.5
++
++
+ @dataclass(kw_only=True)
+ class FiledTerrainGeneratorCfg(TerrainGeneratorCfgBase):
+     class_type: type = FiledTerrainGenerator
+diff --git a/src/instinct_mj/terrains/trimesh/mesh_terrains_cfg.py b/src/instinct_mj/terrains/trimesh/mesh_terrains_cfg.py
+index bb9eb85..8b4812c 100644
+--- a/src/instinct_mj/terrains/trimesh/mesh_terrains_cfg.py
++++ b/src/instinct_mj/terrains/trimesh/mesh_terrains_cfg.py
+@@ -5,6 +5,7 @@ import mujoco
+ import numpy as np
+ from mjlab.terrains import SubTerrainCfg as SubTerrainBaseCfg
+ from instinct_mj.terrains.height_field.hf_terrains_cfg import PerlinPlaneTerrainCfg
++from instinct_mj.terrains.terrain_generator_cfg import MultiRadiusFlatPatchSamplingCfg
+ 
+ 
+ from . import mesh_terrains
+@@ -22,6 +23,7 @@ class WallTerrainCfgMixin:
+ class PerlinMeshRandomMultiBoxTerrainCfg(SubTerrainBaseCfg, WallTerrainCfgMixin):
+     """Configuration for a sub-terrain with multiple random boxes and optional Perlin noise."""
+ 
++    flat_patch_sampling: dict[str, MultiRadiusFlatPatchSamplingCfg] | None = None
+     box_height_mean: tuple[float, float] | float = MISSING
+     box_height_range: float = MISSING
+     box_length_mean: tuple[float, float] | float = MISSING
