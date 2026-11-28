@@ -1,8 +1,6 @@
 """G1 Navigation with saved command history; dry-run unless --nodryrun is supplied."""
 
 import argparse
-import hashlib
-import json
 from pathlib import Path
 
 import numpy as np
@@ -16,72 +14,11 @@ from instinct_onboard.ros_nodes.realsense import RealsenseMPCamera
 from instinct_onboard.ros_nodes.unitree import UnitreeNode
 
 
-class CaptureSession:
-    """Record the exact input/output of one normal NavigationAgent.step call."""
-
-    def __init__(self, session):
-        self.session = session
-
-    def get_inputs(self):
-        return self.session.get_inputs()
-
-    def run(self, names, inputs):
-        self.observation = next(iter(inputs.values())).copy()
-        outputs = self.session.run(names, inputs)
-        self.action = outputs[0].copy()
-        return outputs
-
-
-def capture_navigation_snapshot(node, output):
-    """Evaluate first-activation inputs and record the real packing path on a dry-run topic."""
-    if not node.dryrun:
-        raise ValueError("Navigation diagnostics require dry-run.")
-    session = node.policy.ort_sessions["policy"]
-    capture = CaptureSession(session)
-    node.policy.reset()
-    node.base_velocity_cmd.fill(0)
-    node.policy.ort_sessions["policy"] = capture
-    try:
-        target, _ = node.policy.step()
-    finally:
-        node.policy.ort_sessions["policy"] = session
-    if not node.send_target_joint_state(target):
-        raise RuntimeError("Failed to pack diagnostic dry-run targets.")
-    bundle = Path(node.policy.logdir)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("xb") as stream:
-        np.savez_compressed(
-            stream,
-            observation=capture.observation,
-            action=capture.action,
-            target_position=target.position,
-            motor_q=np.array([m.q for m in node.low_cmd_buffer.motor_cmd[: node.NUM_JOINTS]]),
-            motor_kp=np.array([m.kp for m in node.low_cmd_buffer.motor_cmd[: node.NUM_JOINTS]]),
-            motor_kd=np.array([m.kd for m in node.low_cmd_buffer.motor_cmd[: node.NUM_JOINTS]]),
-            joint_pos=node.joint_pos_.copy(),
-            joint_vel=node.joint_vel_.copy(),
-            raw_motor_q=np.array([m.q for m in node.low_state_buffer.motor_state[: node.NUM_JOINTS]]),
-            raw_motor_dq=np.array([m.dq for m in node.low_state_buffer.motor_state[: node.NUM_JOINTS]]),
-            torso_quaternion=node._get_quat_w_obs(),
-            torso_gyro=node._get_base_ang_vel_obs(),
-            depth_m=node.get_depth_image().copy(),
-            joint_names=np.array(node.sim_joint_names),
-            metadata_json=json.dumps(node.policy.metadata),
-            policy_sha256=hashlib.sha256((bundle / "exported/policy.onnx").read_bytes()).hexdigest(),
-            config_sha256=hashlib.sha256((bundle / "params/env.yaml").read_bytes()).hexdigest(),
-            low_cmd_topic=node.low_cmd_topic,
-            computer_clip_torque=node.computer_clip_torque,
-            torque_limits=node.torque_limits,
-        )
-    node.get_logger().info(f"Saved first-policy-step snapshot to {output}; dry-run only, exiting.")
-
-
 class G1NavigationNode(RealsenseMPCamera, UnitreeNode):
-    def __init__(self, *, control_dt=0.02, deadband=0.1, diagnose_output=None, **kwargs):
+    def __init__(self, *, control_dt=0.02, deadband=0.1, **kwargs):
         super().__init__(**kwargs)
         self.control_dt = control_dt
         self.deadband = deadband
-        self.diagnose_output = diagnose_output
         self.base_velocity_cmd = np.zeros(3, dtype=np.float32)
         self.mode = "cold_start"
         # The existing controller callback stops motors and exits on either L2 or R2.
@@ -107,9 +44,6 @@ class G1NavigationNode(RealsenseMPCamera, UnitreeNode):
         return axes * np.array([1.0 if axes[0] >= 0 else 0.5, 0.25, 1.0], dtype=np.float32)
 
     def main_loop_callback(self):
-        if self.diagnose_output is not None:
-            capture_navigation_snapshot(self, self.diagnose_output)
-            raise SystemExit(0)
         joy = self._joystick.data
         if self.mode == "cold_start":
             self.base_velocity_cmd.fill(0)
@@ -138,14 +72,9 @@ def parse_args(argv=None):
     parser.add_argument("--camera-serial", default=None)
     parser.add_argument("--deadband", type=float, default=0.1)
     parser.add_argument("--startup-step-size", type=float, default=0.05)
-    parser.add_argument(
-        "--diagnose-output", type=Path, help="Save one first-policy-step snapshot and exit; dry-run only"
-    )
     args = parser.parse_args(argv)
     if not 0 <= args.deadband < 1 or args.startup_step_size <= 0:
         parser.error("Require 0 <= deadband < 1 and startup-step-size > 0.")
-    if args.diagnose_output is not None and args.nodryrun:
-        parser.error("--diagnose-output cannot be combined with --nodryrun.")
     return args
 
 
@@ -162,7 +91,6 @@ def main(args):
             robot_class_name=deployment["robot_class_name"],
             control_dt=deployment["control_dt"],
             deadband=args.deadband,
-            diagnose_output=args.diagnose_output,
             dryrun=not args.nodryrun,
             depth_resolution=(480, 270),
             depth_fps=60,
@@ -185,10 +113,7 @@ def main(args):
             d_gains=node.policy.d_gains,
         )
         node.start_ros_handlers()
-        if args.diagnose_output is not None:
-            node.get_logger().info("Diagnostic dry-run: no cold-start motion; sampling current pose once and exiting.")
-        else:
-            node.get_logger().info("Ready: R1 zero-command mode; L1 Navigation; L2/R2 emergency stop.")
+        node.get_logger().info("Ready: R1 zero-command mode; L1 Navigation; L2/R2 emergency stop.")
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
