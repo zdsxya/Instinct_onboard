@@ -1,4 +1,4 @@
-"""G1 Navigation with current velocity commands; dry-run unless --nodryrun is supplied."""
+"""G1 Navigation with saved command history; dry-run unless --nodryrun is supplied."""
 
 import argparse
 from pathlib import Path
@@ -100,6 +100,10 @@ def main(args):
         )
         node.torque_limits = np.asarray(deployment["effort_limits"], dtype=np.float32)
         node.policy = NavigationAgent(str(args.logdir), node)
+        node.get_logger().info(
+            f"Navigation bundle: {args.logdir}; command history: {node.policy.command_frames} frames; "
+            f"observation: {node.policy.observation_dim} values."
+        )
         node.cold_start = ColdStartAgent(
             startup_step_size=args.startup_step_size,
             ros_node=node,

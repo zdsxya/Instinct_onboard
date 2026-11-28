@@ -22,9 +22,12 @@ BUNDLE = ROOT / "models/g1_navigation_2026-11-26_13-38-30_29000"
 
 
 class TestNavigationRuntime(unittest.TestCase):
+    bundle = BUNDLE
+    command_frames = 1
+
     @classmethod
     def setUpClass(cls):
-        if not (BUNDLE / "exported/policy.onnx").exists():
+        if not (cls.bundle / "exported/policy.onnx").exists():
             raise unittest.SkipTest("Export the Navigation bundle first.")
         cls.stack = contextlib.ExitStack()
         cls.addClassCleanup(cls.stack.close)
@@ -60,7 +63,7 @@ class TestNavigationRuntime(unittest.TestCase):
 
         cls.node = Measurements()
         with contextlib.redirect_stdout(io.StringIO()):
-            cls.agent = NavigationAgent(str(BUNDLE), cls.node)
+            cls.agent = NavigationAgent(str(cls.bundle), cls.node)
         cls.session = RecordingSession(cls.agent.ort_sessions["policy"])
         cls.agent.ort_sessions["policy"] = cls.session
 
@@ -73,8 +76,10 @@ class TestNavigationRuntime(unittest.TestCase):
         self.node.gyro[:] = 0
         self.node.depth[:] = 1.25
 
-    def test_complete_frames_current_command_and_depth_stride(self):
-        frames, depths = [], []
+    def test_complete_frames_command_history_and_depth_stride(self):
+        frames, depths, commands = [], [], []
+        command_dim = 3 * self.command_frames
+        depth_end = command_dim + 4608
         for tick in range(45):
             self.node.base_velocity_cmd[:] = [tick / 100, -0.1, 0.3]
             self.node.gyro[:] = [tick / 10, -0.3, 0.1]
@@ -92,15 +97,21 @@ class TestNavigationRuntime(unittest.TestCase):
             )
             frames.append(frame)
             depths.append(tick / 50)
+            commands.append(self.node.base_velocity_cmd.copy())
             target, _ = self.agent.step()
             raw = self.session.inputs["observation"][0]
-            self.assertEqual(raw.shape, (5541,))
-            np.testing.assert_array_equal(raw[:3], self.node.base_velocity_cmd)
+            self.assertEqual(raw.shape, (depth_end + 930,))
+            expected_commands = np.stack(
+                [commands[max(0, tick - age)] for age in range(self.command_frames - 1, -1, -1)]
+            )
+            np.testing.assert_array_equal(raw[:command_dim].reshape(self.command_frames, 3), expected_commands)
             expected_frames = np.stack([frames[max(0, tick - age)] for age in range(9, -1, -1)])
-            np.testing.assert_allclose(raw[4611:].reshape(10, 93), expected_frames, atol=1e-7)
+            np.testing.assert_allclose(raw[depth_end:].reshape(10, 93), expected_frames, atol=1e-7)
             selected = np.array([depths[max(0, tick - age)] for age in range(35, -1, -5)])
             np.testing.assert_allclose(
-                raw[3:4611].reshape(8, 18, 32), np.broadcast_to(selected[:, None, None], (8, 18, 32)), atol=1e-6
+                raw[command_dim:depth_end].reshape(8, 18, 32),
+                np.broadcast_to(selected[:, None, None], (8, 18, 32)),
+                atol=1e-6,
             )
             term = self.agent.action_terms[0]
             np.testing.assert_allclose(
@@ -114,16 +125,47 @@ class TestNavigationRuntime(unittest.TestCase):
         self.agent.reset()
         self.node.gyro[:] = [1, 2, 3]
         self.node.depth[:] = 2
+        self.node.base_velocity_cmd[:] = [0.2, -0.1, 0.3]
         self.agent.step()
         raw = self.session.inputs["observation"][0]
-        history = raw[4611:].reshape(10, 93)
+        command_dim = 3 * self.command_frames
+        depth_end = command_dim + 4608
+        np.testing.assert_array_equal(
+            raw[:command_dim].reshape(self.command_frames, 3),
+            np.broadcast_to(self.node.base_velocity_cmd, (self.command_frames, 3)),
+        )
+        history = raw[depth_end:].reshape(10, 93)
         np.testing.assert_array_equal(history, np.broadcast_to(history[-1], history.shape))
         np.testing.assert_array_equal(history[:, -29:], 0)
         np.testing.assert_array_equal(history[-1, 3:6], [1, 2, 3])
-        np.testing.assert_allclose(raw[3:4611], 0.8, atol=1e-6)
+        np.testing.assert_allclose(raw[command_dim:depth_end], 0.8, atol=1e-6)
+
+    def test_zero_command_replaces_history_one_tick_at_a_time(self):
+        self.node.base_velocity_cmd[:] = [0.5, 0, 0]
+        self.agent.step()
+        self.node.base_velocity_cmd.fill(0)
+        for zero_frames in range(1, self.command_frames + 1):
+            self.agent.step()
+            commands = self.session.inputs["observation"][0, : 3 * self.command_frames].reshape(-1, 3)
+            np.testing.assert_array_equal(commands[-zero_frames:], 0)
+            np.testing.assert_array_equal(commands[: self.command_frames - zero_frames, 0], 0.5)
+
+    def test_mixed_command_history_configuration_is_rejected(self):
+        term = self.agent.cfg["observations"]["policy"]["velocity_commands"]
+        with patch.dict(term, history_length=1 if self.command_frames == 8 else 8):
+            with self.assertRaisesRegex(ValueError, "command history must match"):
+                self.agent._load_models()
+        self.agent.command_frames = self.command_frames
+
+    def test_mixed_onnx_shape_is_rejected(self):
+        wrong = Mock()
+        wrong.get_inputs.return_value = [types.SimpleNamespace(shape=[1, 5541 if self.command_frames == 8 else 5562])]
+        with patch.object(onnxruntime, "InferenceSession", return_value=wrong):
+            with self.assertRaisesRegex(ValueError, "Expected Navigation ONNX shapes"):
+                self.agent._load_models()
 
     def test_exported_actions_match_original_checkpoint_fixtures(self):
-        fixtures = np.load(BUNDLE / "exported/verification_inputs.npz")
+        fixtures = np.load(self.bundle / "exported/verification_inputs.npz")
         for observation, expected in zip(fixtures["observations"], fixtures["actions"]):
             actual = self.session.run(None, {"observation": observation[None]})[0][0]
             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
@@ -139,7 +181,7 @@ class TestNavigationRuntime(unittest.TestCase):
                 self.agent.step()
 
     def test_joint_defaults_scaling_and_gains_match_saved_training_config(self):
-        source = yaml.safe_load((BUNDLE / "source/env.yaml").read_text())
+        source = yaml.safe_load((self.bundle / "source/env.yaml").read_text())
         robot = source["scene"]["entities"]["robot"]
         joint_names = self.node.sim_joint_names
         defaults = robot["init_state"]["joint_pos"]
@@ -156,6 +198,11 @@ class TestNavigationRuntime(unittest.TestCase):
             self.assertAlmostEqual(self.agent.action_terms[0].scale[i], scale, places=6)
             np.testing.assert_allclose(self.agent.p_gains[i], actuator["stiffness"], rtol=1e-6)
             np.testing.assert_allclose(self.agent.d_gains[i], actuator["damping"], rtol=1e-6)
+
+
+class TestNavigationCommandHistory8Runtime(TestNavigationRuntime):
+    bundle = ROOT / "models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000"
+    command_frames = 8
 
 
 class TestNavigationEntry(unittest.TestCase):

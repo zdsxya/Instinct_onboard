@@ -1,4 +1,4 @@
-"""Export the saved single-command Navigation policy without changing training code."""
+"""Export saved single-frame or eight-frame command Navigation policies."""
 
 import argparse
 import copy
@@ -43,8 +43,9 @@ def load_policy(checkpoint):
     terms = env["observations"]["policy"]["terms"]
     if list(terms) != ["velocity_commands", "depth_image", "proprio"]:
         raise ValueError("Expected Navigation observation order: command, depth, proprio.")
-    if terms["velocity_commands"]["history_length"] not in (0, 1) or terms["proprio"]["history_length"] != 10:
-        raise ValueError("This exporter requires current commands and ten complete proprioceptive frames.")
+    command_frames = terms["velocity_commands"]["history_length"] or 1
+    if command_frames not in (1, 8) or terms["proprio"]["history_length"] != 10:
+        raise ValueError("Expected one or eight command frames and ten complete proprioceptive frames.")
     if terms["proprio"]["func"] != "instinct_mj.tasks.navigation.mdp:proprio":
         raise ValueError("Expected Navigation proprioception.")
     if any(terms[name]["scale"] is not None or terms[name]["clip"] is not None for name in terms):
@@ -53,7 +54,7 @@ def load_policy(checkpoint):
     if policy_cfg.pop("class_name") != "EncoderActorCritic":
         raise ValueError("Expected Navigation EncoderActorCritic.")
     formats = {
-        "policy": {"velocity_commands": (3,), "depth_image": (8, 18, 32), "proprio": (930,)},
+        "policy": {"velocity_commands": (3 * command_frames,), "depth_image": (8, 18, 32), "proprio": (930,)},
         "critic": {"proprio": (93,)},
     }
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -62,7 +63,7 @@ def load_policy(checkpoint):
     norm_cfg = copy.deepcopy(agent["normalizers"]["policy"])
     if norm_cfg.pop("class_name") != "EmpiricalNormalization":
         raise ValueError("Expected saved empirical observation normalization.")
-    normalizer = EmpiricalNormalization(5541, **norm_cfg)
+    normalizer = EmpiricalNormalization(3 * command_frames + 4608 + 930, **norm_cfg)
     normalizer.load_state_dict(state["policy_normalizer_state_dict"], strict=True)
     return NavigationPolicy(policy, normalizer).eval(), env, agent, state["iter"]
 
@@ -137,7 +138,7 @@ def build_configuration(env, robot_mjcf):
     }, joints
 
 
-def verify_export(model, exported):
+def verify_export(model, exported, command_frames):
     """Compare ONNX against the original normalized PyTorch inference on raw observations."""
     onnx.checker.check_model(str(exported / "policy.onnx"))
     options = ort.SessionOptions()
@@ -146,15 +147,20 @@ def verify_export(model, exported):
         str(exported / "policy.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
     )
     rng = np.random.default_rng(29000)
+    command_dim = 3 * command_frames
+    depth_end = command_dim + 4608
+    observation_dim = depth_end + 930
     observations, actions, max_error = [], [], 0.0
     with torch.inference_mode():
         for i in range(64):
-            observation = rng.normal(0, 0.3, (1, 5541)).astype(np.float32)
-            observation[:, :3] = rng.uniform([-0.5, -0.25, -1], [1, 0.25, 1], (1, 3))
-            observation[:, 3:4611] = rng.uniform(0, 1, (1, 4608))
-            observation[:, 4611:].reshape(1, 10, 93)[:, :, :3] = [0, 0, -1]
+            observation = rng.normal(0, 0.3, (1, observation_dim)).astype(np.float32)
+            observation[:, :command_dim] = rng.uniform([-0.5, -0.25, -1], [1, 0.25, 1], (command_frames, 3)).reshape(
+                1, -1
+            )
+            observation[:, command_dim:depth_end] = rng.uniform(0, 1, (1, 4608))
+            observation[:, depth_end:].reshape(1, 10, 93)[:, :, :3] = [0, 0, -1]
             if i < 2:
-                observation[:, 3:4611] = i
+                observation[:, command_dim:depth_end] = i
             expected = model(torch.from_numpy(observation)).numpy()
             actual = session.run(None, {"observation": observation})[0]
             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
@@ -170,20 +176,22 @@ def export(checkpoint, output_dir, robot_mjcf):
     if output_dir == checkpoint.parent or output_dir in checkpoint.parents or checkpoint.parent in output_dir.parents:
         raise ValueError("The output directory must be separate from the training run.")
     model, env, agent, iteration = load_policy(checkpoint)
+    command_frames = env["observations"]["policy"]["terms"]["velocity_commands"]["history_length"] or 1
+    observation_dim = 3 * command_frames + 4608 + 930
     config, joints = build_configuration(env, robot_mjcf)
     exported = output_dir / "exported"
     exported.mkdir(parents=True, exist_ok=True)
     with torch.inference_mode():
         torch.onnx.export(
             model,
-            torch.zeros(1, 5541),
+            torch.zeros(1, observation_dim),
             str(exported / "policy.onnx"),
             input_names=["observation"],
             output_names=["action"],
             opset_version=17,
             dynamo=False,
         )
-    verification = verify_export(model, exported)
+    verification = verify_export(model, exported, command_frames)
     metadata = {
         "format": "instinct_mj_navigation_v1",
         "checkpoint": str(checkpoint),
@@ -193,9 +201,9 @@ def export(checkpoint, output_dir, robot_mjcf):
         "training_agent_sha256": sha256(checkpoint.parent / "params/agent.yaml"),
         "robot_mjcf_sha256": sha256(robot_mjcf),
         "joint_names": joints,
-        "raw_observation_dim": 5541,
-        "actor_input_dim": 965,
-        "command_frames": 1,
+        "raw_observation_dim": observation_dim,
+        "actor_input_dim": int(model.policy.actor[0].in_features),
+        "command_frames": command_frames,
         "proprio_frames": 10,
         "proprio_frame_order": ["projected_gravity", "base_ang_vel", "joint_pos_rel", "joint_vel", "last_action"],
         "depth_shape": [8, 18, 32],

@@ -23,9 +23,15 @@ class NavigationAgent(ParkourAgent):
             raise ValueError("Expected a Navigation deployment bundle.")
         if self.metadata["joint_names"] != list(self.ros_node.sim_joint_names):
             raise ValueError("Navigation bundle and robot joint orders differ.")
+        self.command_frames = self.cfg["observations"]["policy"]["velocity_commands"]["history_length"] or 1
+        if self.command_frames not in (1, 8) or self.metadata["command_frames"] != self.command_frames:
+            raise ValueError("Navigation command history must match the bundle metadata (one or eight frames).")
+        self.observation_dim = 3 * self.command_frames + 4608 + 930
+        if self.metadata["raw_observation_dim"] != self.observation_dim:
+            raise ValueError("Navigation observation dimension does not match command history.")
         session = ort.InferenceSession(str(exported / "policy.onnx"), providers=ort.get_available_providers())
-        if session.get_inputs()[0].shape != [1, 5541] or session.get_outputs()[0].shape != [1, 29]:
-            raise ValueError("Expected Navigation ONNX shapes [1, 5541] -> [1, 29].")
+        if session.get_inputs()[0].shape != [1, self.observation_dim] or session.get_outputs()[0].shape != [1, 29]:
+            raise ValueError(f"Expected Navigation ONNX shapes [1, {self.observation_dim}] -> [1, 29].")
         self.ort_sessions["policy"] = session
 
     def _get_proprio_obs(self):
@@ -42,7 +48,7 @@ class NavigationAgent(ParkourAgent):
 
     def step(self):
         observation = self._get_observation().reshape(1, -1).astype(np.float32)
-        if observation.shape != (1, 5541) or not np.isfinite(observation).all():
+        if observation.shape != (1, self.observation_dim) or not np.isfinite(observation).all():
             raise RuntimeError("Invalid Navigation observation shape or non-finite sensor data.")
         session = self.ort_sessions["policy"]
         action = session.run(None, {session.get_inputs()[0].name: observation})[0].reshape(-1)

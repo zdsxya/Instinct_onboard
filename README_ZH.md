@@ -9,9 +9,10 @@
 | 任务 | 当前可用入口 | 运行位置 | 模型格式 |
 | --- | --- | --- | --- |
 | Parkour 跑酷 | `scripts/run_g1_parkour_mj.sh` → `scripts/g1_parkour.py` | 本仓库，G1 机器人端 | ONNX 部署包及配套配置 |
-| Navigation 导航 | `scripts/run_g1_navigation_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 含归一化的 ONNX 部署包 |
+| Navigation 单帧指令（原版） | `scripts/run_g1_navigation_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 含归一化的 ONNX 部署包 |
+| Navigation 8 帧指令（新版） | `scripts/run_g1_navigation_cmdhist8_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 独立 cmdhist8 ONNX 部署包 |
 
-两种任务均有独立的机器人启动入口。Navigation 部署版适配原 `model_29000.pt`，已完成离线验证，尚未进行真实机器人测试。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
+两种任务均有独立的机器人启动入口。Navigation 分别适配原单帧 `model_29000.pt` 和新版 8 帧指令历史 `model_30000.pt`，已完成离线验证，尚未进行真实机器人测试。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
 
 ## 环境准备
 
@@ -105,11 +106,11 @@ bash scripts/run_g1_parkour_mj.sh --nodryrun
 
 ## Navigation：机器人端启动
 
-Navigation 使用独立部署包，保留原模型的当前三维速度指令、10 帧完整本体观测和 8 帧深度图。原始观测为 5541 维，Actor 输入为 965 维；ONNX 内包含 checkpoint 保存的观测归一化参数。
+Navigation 的单帧版与 8 帧版各有独立部署包，均保留 10 帧完整本体观测和 8 帧深度图。单帧版原始观测为 5541 维、Actor 输入为 965 维；新版为 5562 / 986 维，速度指令按从旧到新堆叠 8 帧。ONNX 包含各自 checkpoint 保存的观测归一化参数，原单帧默认入口不变。
 
 ### 1. 准备部署包
 
-在训练电脑的 `instinct_onboard` 目录运行本仓库的导出器，再将代码和模型复制到 G1。完整导出、传输命令见 [Navigation 部署说明](DEPLOY_NAVIGATION.md)。机器人端至少需要：
+两个部署包均已随 Git 保存，可在另一台电脑下载后传到 G1。完整下载、传输、现场操作及重新导出命令见 [Navigation 部署说明](DEPLOY_NAVIGATION.md)。新版目录为 `models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000/`，与下列原版具有相同文件结构：
 
 ```text
 models/g1_navigation_2026-11-26_13-38-30_29000/
@@ -126,6 +127,10 @@ models/g1_navigation_2026-11-26_13-38-30_29000/
 在 G1 上完成与 Parkour 相同的环境准备后，从 `~/instinct_onboard` 运行：
 
 ```bash
+# 新版 8 帧指令历史
+bash scripts/run_g1_navigation_cmdhist8_mj.sh
+
+# 原单帧版
 bash scripts/run_g1_navigation_mj.sh
 ```
 
@@ -134,10 +139,13 @@ bash scripts/run_g1_navigation_mj.sh
 ### 3. 实际控制机器人
 
 ```bash
-bash scripts/run_g1_navigation_mj.sh --nodryrun
+# 新版；原单帧版使用 run_g1_navigation_mj.sh。
+bash scripts/run_g1_navigation_cmdhist8_mj.sh --nodryrun
 ```
 
 初始姿态就绪后按 R1 进入零速度指令模式，按 L1 启用导航。左摇杆控制前后和侧移，右摇杆控制转向；R1 将指令归零，L2/R2 急停并退出，Ctrl+C 关闭电机并退出。
+
+**与旧 Parkour 操作截图不同：此入口不使用 `--standdir`，L1+R1 不是急停；急停使用 L2 或 R2。** 8 帧版将当前指令归零后，历史会在 8 个零指令采样后全部替换（从首个零样本起约 140 ms），不保证机器人在该时间内停止。
 
 速度范围为前后 `[-0.5, 1.0] m/s`、侧向 `[-0.25, 0.25] m/s`、转向 `[-1, 1] rad/s`。零速与导航模式共用同一个策略并保留观测历史。此版本由手柄提供速度指令，尚未接入实机定位或目标点规划；上机前需核对相机安装姿态和躯干 IMU。
 
@@ -158,7 +166,7 @@ NAV_CHECKPOINT="$PWD/logs/instinct_rl/g1_navigation_supermimic/2026-11-26_13-38-
   --checkpoint-file "$NAV_CHECKPOINT" --viewer native
 ```
 
-仿真使用 `.pt` 模型；机器人入口加载导出的 ONNX 部署包。现有训练配置与原 checkpoint 均保持单帧速度指令。
+仿真使用 `.pt` 模型；机器人入口加载导出的 ONNX 部署包。上述命令对应原单帧 checkpoint。新 checkpoint 需要 InstinctMJ 仿真端也匹配 8 帧 command history；本次修改仅涉及 onboard 部署，不能只替换仿真权重路径而沿用单帧配置。
 
 ## 代码结构与离线检查
 

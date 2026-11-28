@@ -80,3 +80,25 @@ This is the onboard code for Project Instinct. Dsgiend for supporting the infere
 - In `instinct_onboard/agents/`, you can find the agents that are used to run the network (as well as collect the observations).
 
 - Do NOT scale the action of the network output. The action scaling happens in the ros node side.
+
+## Navigation deployment variants
+
+Both deployment bundles are tracked in Git and include normalization in ONNX.
+
+| Variant | Default launcher | Raw input / actor input |
+| --- | --- | --- |
+| Original single command frame, `model_29000.pt` | `bash scripts/run_g1_navigation_mj.sh` | 5541 / 965 |
+| Eight command frames, `model_30000.pt` | `bash scripts/run_g1_navigation_cmdhist8_mj.sh` | 5562 / 986 |
+
+Both launchers default to dry-run; real motor commands require `--nodryrun`.
+The original launcher and model are unchanged. The new bundle is stored separately
+in `models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000`. Keep each bundle's
+configuration, metadata and ONNX together.
+
+R1 selects zero-command mode; L1 enables joystick navigation. Zero-command mode
+uses the same policy and preserves history: the eight-frame variant takes eight
+zero-command samples to replace the previous commands. **L2 or R2 stops motors
+and exits; L1+R1 is not an emergency stop in this entry point.** Both variants have
+been checked offline, but have not been validated on a physical robot. See
+[Navigation deployment instructions](DEPLOY_NAVIGATION.md) for download, transfer,
+operation and export commands.
