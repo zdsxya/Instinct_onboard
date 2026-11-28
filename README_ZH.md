@@ -12,7 +12,7 @@
 | Navigation 单帧指令（原版） | `scripts/run_g1_navigation_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 含归一化的 ONNX 部署包 |
 | Navigation 8 帧指令（新版） | `scripts/run_g1_navigation_cmdhist8_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 独立 cmdhist8 ONNX 部署包 |
 
-两种任务均有独立的机器人启动入口。Navigation 分别适配原单帧 `model_29000.pt` 和新版 8 帧指令历史 `model_30000.pt`，已完成离线验证，尚未进行真实机器人测试。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
+两种任务均有独立的机器人启动入口。Navigation 分别适配原单帧 `model_29000.pt` 和新版 8 帧指令历史 `model_30000.pt`，已完成离线数值验证；目前收到 R1 接管后手臂快速收拢的实机反馈，尚未通过实机验证，请先按 [Navigation 诊断说明](DEPLOY_NAVIGATION.md#排查-r1-接管后手臂快速收拢) 排查。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
 
 ## 环境准备
 

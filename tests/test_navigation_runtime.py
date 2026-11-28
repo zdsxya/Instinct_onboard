@@ -3,9 +3,14 @@
 import argparse
 import ast
 import contextlib
+import hashlib
 import io
+import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -199,6 +204,73 @@ class TestNavigationRuntime(unittest.TestCase):
             np.testing.assert_allclose(self.agent.p_gains[i], actuator["stiffness"], rtol=1e-6)
             np.testing.assert_allclose(self.agent.d_gains[i], actuator["damping"], rtol=1e-6)
 
+    def test_diagnostic_snapshot_uses_real_dryrun_packing_and_can_be_replayed(self):
+        TestNavigationEntry.setUpClass()
+        capture = TestNavigationEntry.namespace["capture_navigation_snapshot"]
+        transport_stub = types.ModuleType("unitree_hg.msg")
+        for name in ("IMUState", "LowCmd", "LowState"):
+            setattr(transport_stub, name, type(name, (), {}))
+        crc_stub = types.ModuleType("crc_module")
+        crc_stub.get_crc = lambda message: 0
+        with patch.dict(sys.modules, {"unitree_hg.msg": transport_stub, "crc_module": crc_stub}):
+            from instinct_onboard.robot_cfgs import G1_29Dof_TorsoBase_MJ
+            from instinct_onboard.ros_nodes.unitree import UnitreeNode
+
+        node = self.node
+        node.policy = self.agent
+        node.joint_map = G1_29Dof_TorsoBase_MJ.joint_map
+        node.low_cmd_topic = "/lowcmd_dryrun_test"
+        node.low_cmd_publisher = Mock()
+        node.low_cmd_buffer = types.SimpleNamespace(
+            motor_cmd=[types.SimpleNamespace(mode=0, q=0, dq=0, tau=0, kp=0, kd=0) for _ in range(29)]
+        )
+        node._publish_motor_cmd = types.MethodType(UnitreeNode._publish_motor_cmd, node)
+        node._get_quat_w_obs = lambda: np.array([1, 0, 0, 0], dtype=np.float32)
+        raw_q, raw_qd = np.zeros(29), np.zeros(29)
+        raw_q[node.joint_map] = (self.agent.default_joint_pos + np.arange(29) / 10000) * node.joint_signs
+        raw_qd[node.joint_map] = np.arange(29) / 1000 * node.joint_signs
+        state = types.SimpleNamespace(
+            mode_machine=0, motor_state=[types.SimpleNamespace(q=q, dq=dq) for q, dq in zip(raw_q, raw_qd)]
+        )
+        UnitreeNode._low_state_callback(node, state)
+        node.torque_limits = np.array(self.agent.cfg["deployment"]["effort_limits"], dtype=np.float32)
+        (ROOT / ".cache").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as directory:
+            output = Path(directory) / "snapshot.npz"
+            capture(node, output)
+            node.low_cmd_publisher.publish.assert_called_once()
+            self.assertTrue(all(motor.mode == 0 for motor in node.low_cmd_buffer.motor_cmd))
+            with np.load(output, allow_pickle=False) as saved:
+                data = {key: saved[key] for key in saved.files}
+            np.testing.assert_array_equal(data["observation"], self.session.inputs["observation"])
+            np.testing.assert_array_equal(data["action"], self.session.outputs[0])
+            self.assertIs(self.agent.ort_sessions["policy"], self.session)
+            checkpoint = Path(self.agent.metadata["checkpoint"])
+            if checkpoint.is_file():
+                command = [
+                    sys.executable,
+                    str(ROOT / "scripts/check_navigation_policy.py"),
+                    "--logdir",
+                    str(self.bundle),
+                    "--snapshot",
+                    str(output),
+                    "--output",
+                    str(Path(directory) / "report.json"),
+                ]
+                environment = dict(os.environ, PYTHONPATH=str(ROOT), OMP_NUM_THREADS="1")
+                result = subprocess.run(command, env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data["motor_q"][16] += 0.5
+                np.savez_compressed(output, **data)
+                result = subprocess.run(command, env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                report = json.loads((Path(directory) / "report.json").read_text())
+                self.assertFalse(report["cases"][0]["checks"]["motor_target_mapping_and_torque_clip"])
+            with patch.object(node, "dryrun", False):
+                with self.assertRaisesRegex(ValueError, "require dry-run"):
+                    capture(node, output)
+            node.low_cmd_publisher.publish.assert_called_once()
+
 
 class TestNavigationCommandHistory8Runtime(TestNavigationRuntime):
     bundle = ROOT / "models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000"
@@ -218,12 +290,15 @@ class TestNavigationEntry(unittest.TestCase):
             "np": np,
             "argparse": argparse,
             "Path": Path,
+            "json": json,
+            "hashlib": hashlib,
         }
         exec(compile(ast.Module(body=definitions, type_ignores=[]), str(script), "exec"), cls.namespace)
 
     def setUp(self):
         self.node = self.namespace["G1NavigationNode"].__new__(self.namespace["G1NavigationNode"])
         self.node.mode = "cold_start"
+        self.node.diagnose_output = None
         self.node.deadband = 0.1
         self.node.base_velocity_cmd = np.zeros(3, dtype=np.float32)
         self.joy = types.SimpleNamespace(R1=False, L1=False, ly=1.0, lx=-1.0, rx=1.0)
@@ -266,6 +341,19 @@ class TestNavigationEntry(unittest.TestCase):
         self.node.send_target_joint_state.return_value = False
         with self.assertRaisesRegex(RuntimeError, "Failed to send"):
             self.node.main_loop_callback()
+
+    def test_diagnostics_reject_real_control_and_bypass_cold_start(self):
+        parse = self.namespace["parse_args"]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse(["--logdir", str(BUNDLE), "--diagnose-output", "snapshot.npz", "--nodryrun"])
+        self.node.diagnose_output = Path("snapshot.npz")
+        capture = Mock()
+        with patch.dict(self.namespace, capture_navigation_snapshot=capture), self.assertRaises(SystemExit) as error:
+            self.node.main_loop_callback()
+        self.assertEqual(error.exception.code, 0)
+        capture.assert_called_once_with(self.node, self.node.diagnose_output)
+        self.node.cold_start.step.assert_not_called()
+        self.node.send_target_joint_state.assert_not_called()
 
     def test_l2_r2_use_existing_immediate_motor_shutdown(self):
         stub = types.ModuleType("unitree_go.msg")
