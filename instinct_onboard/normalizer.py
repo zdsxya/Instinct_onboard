@@ -28,7 +28,7 @@ class Normalizer:
         data = np.load(load_path)
         self.mean = data["mean"].squeeze(0)
         self.std = data["std"].squeeze(0)
-        self.eps = data["eps"].squeeze(0)
+        self.eps = np.asarray(data["eps"], dtype=np.float32).reshape(-1)
 
     def normalize(self, x: np.ndarray) -> np.ndarray:
         return (x - self.mean) / (self.std + self.eps)

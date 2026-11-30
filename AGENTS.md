@@ -4,8 +4,9 @@
 
 ## Environment
 
-- You are running on an **Agent-Host computer** — do not run commands directly; ask for how to connect and run commands on the run-host if not known.
-- Do not change files outside the project folder on the run-host without explicit permission.
+- This checkout is local reference code on an **Agent-Host computer**. Local inspection, edits, and offline checks are allowed. Ask for run-host connection details before running robot or simulation workloads.
+- Changes are committed and pushed here, then pulled on another computer for remote deployment. The project path on the run-host is `/home/aaa/instinct_onboard`.
+- Do not change files outside the project folder without explicit permission.
 - Do not change any comments unless they become inconsistent with the current design.
 - Always run `pre-commit run --all-files` before committing to ensure code quality and consistency.
 

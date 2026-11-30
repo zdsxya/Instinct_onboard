@@ -1,4 +1,4 @@
-"""Export saved single-frame or eight-frame command Navigation policies."""
+"""Package split Navigation exports with onboard configuration and checkpoint verification."""
 
 import argparse
 import copy
@@ -16,6 +16,7 @@ import torch
 import yaml
 from instinct_rl.modules import EmpiricalNormalization, EncoderActorCritic
 
+from instinct_onboard.normalizer import Normalizer
 from instinct_onboard.robot_cfgs import G1_29Dof_TorsoBase_MJ
 
 
@@ -140,12 +141,15 @@ def build_configuration(env, robot_mjcf):
 
 def verify_export(model, exported, command_frames):
     """Compare ONNX against the original normalized PyTorch inference on raw observations."""
-    onnx.checker.check_model(str(exported / "policy.onnx"))
+    for filename in ("0-depth_image.onnx", "actor.onnx"):
+        onnx.checker.check_model(str(exported / filename))
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
-    session = ort.InferenceSession(
-        str(exported / "policy.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
+    encoder = ort.InferenceSession(
+        str(exported / "0-depth_image.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
     )
+    actor = ort.InferenceSession(str(exported / "actor.onnx"), sess_options=options, providers=["CPUExecutionProvider"])
+    normalizer = Normalizer(load_path=str(exported / "policy_normalizer.npz"))
     rng = np.random.default_rng(29000)
     command_dim = 3 * command_frames
     depth_end = command_dim + 4608
@@ -162,7 +166,12 @@ def verify_export(model, exported, command_frames):
             if i < 2:
                 observation[:, command_dim:depth_end] = i
             expected = model(torch.from_numpy(observation)).numpy()
-            actual = session.run(None, {"observation": observation})[0]
+            normalized = normalizer.normalize(observation)
+            latent = encoder.run(
+                None, {encoder.get_inputs()[0].name: normalized[:, command_dim:depth_end].reshape(1, 8, 18, 32)}
+            )[0]
+            actor_input = np.concatenate((normalized[:, :command_dim], normalized[:, depth_end:], latent), axis=1)
+            actual = actor.run(None, {actor.get_inputs()[0].name: actor_input})[0]
             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
             max_error = max(max_error, float(np.max(np.abs(actual - expected))))
             observations.append(observation[0])
@@ -171,29 +180,32 @@ def verify_export(model, exported, command_frames):
     return {"samples": 64, "max_action_abs_error": max_error, "atol": 1e-4, "rtol": 1e-4}
 
 
-def export(checkpoint, output_dir, robot_mjcf):
+def export(checkpoint, output_dir, robot_mjcf, split_export_dir=None):
     checkpoint, output_dir = checkpoint.resolve(), output_dir.resolve()
     if output_dir == checkpoint.parent or output_dir in checkpoint.parents or checkpoint.parent in output_dir.parents:
         raise ValueError("The output directory must be separate from the training run.")
+    split_export_dir = (split_export_dir or checkpoint.parent / "exported").resolve()
+    source_metadata = json.loads((split_export_dir / "metadata.json").read_text())
+    if source_metadata["checkpoint_sha256"] != sha256(checkpoint):
+        raise ValueError("Split ONNX exports and checkpoint differ.")
     model, env, agent, iteration = load_policy(checkpoint)
     command_frames = env["observations"]["policy"]["terms"]["velocity_commands"]["history_length"] or 1
     observation_dim = 3 * command_frames + 4608 + 930
     config, joints = build_configuration(env, robot_mjcf)
     exported = output_dir / "exported"
     exported.mkdir(parents=True, exist_ok=True)
-    with torch.inference_mode():
-        torch.onnx.export(
-            model,
-            torch.zeros(1, observation_dim),
-            str(exported / "policy.onnx"),
-            input_names=["observation"],
-            output_names=["action"],
-            opset_version=17,
-            dynamo=False,
-        )
+    for filename in (
+        "0-depth_image.onnx",
+        "actor.onnx",
+        "actor.onnx.data",
+        "policy_normalizer.npz",
+        "verification.json",
+    ):
+        shutil.copy2(split_export_dir / filename, exported / filename)
     verification = verify_export(model, exported, command_frames)
     metadata = {
-        "format": "instinct_mj_navigation_v1",
+        **source_metadata,
+        "format": "instinct_mj_navigation_v2",
         "checkpoint": str(checkpoint),
         "checkpoint_sha256": sha256(checkpoint),
         "checkpoint_iteration": int(iteration),
@@ -208,11 +220,11 @@ def export(checkpoint, output_dir, robot_mjcf):
         "proprio_frame_order": ["projected_gravity", "base_ang_vel", "joint_pos_rel", "joint_vel", "last_action"],
         "depth_shape": [8, 18, 32],
         "depth_frame_offsets": [35, 30, 25, 20, 15, 10, 5, 0],
-        "normalization": "EmpiricalNormalization embedded before depth encoder and actor",
         "normalization_eps": model.normalizer.eps,
         "verification": verification,
     }
     (exported / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    (exported / "policy.onnx").unlink(missing_ok=True)
     (output_dir / "params").mkdir(exist_ok=True)
     (output_dir / "params/env.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     (output_dir / "params/agent.yaml").write_text(yaml.safe_dump(agent, sort_keys=False))
@@ -230,5 +242,6 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--robot-mjcf", type=Path, required=True)
+    parser.add_argument("--split-export-dir", type=Path, help="Defaults to the checkpoint run's exported directory")
     args = parser.parse_args()
-    export(args.checkpoint, args.output_dir, args.robot_mjcf)
+    export(args.checkpoint, args.output_dir, args.robot_mjcf, args.split_export_dir)

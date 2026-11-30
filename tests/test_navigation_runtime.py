@@ -27,7 +27,7 @@ class TestNavigationRuntime(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        if not (cls.bundle / "exported/policy.onnx").exists():
+        if not (cls.bundle / "exported/actor.onnx").exists():
             raise unittest.SkipTest("Export the Navigation bundle first.")
         cls.stack = contextlib.ExitStack()
         cls.addClassCleanup(cls.stack.close)
@@ -64,8 +64,10 @@ class TestNavigationRuntime(unittest.TestCase):
         cls.node = Measurements()
         with contextlib.redirect_stdout(io.StringIO()):
             cls.agent = NavigationAgent(str(cls.bundle), cls.node)
-        cls.session = RecordingSession(cls.agent.ort_sessions["policy"])
-        cls.agent.ort_sessions["policy"] = cls.session
+        cls.session = RecordingSession(cls.agent.ort_sessions["actor"])
+        cls.encoder = RecordingSession(cls.agent.ort_sessions["depth_encoder"])
+        cls.agent.ort_sessions["actor"] = cls.session
+        cls.agent.ort_sessions["depth_encoder"] = cls.encoder
 
     def setUp(self):
         self.agent.reset()
@@ -75,6 +77,15 @@ class TestNavigationRuntime(unittest.TestCase):
         self.node.gravity[:] = [0, 0, -1]
         self.node.gyro[:] = 0
         self.node.depth[:] = 1.25
+        get_observation = self.agent._get_observation
+
+        def record_observation():
+            self.raw_observation = get_observation()
+            return self.raw_observation
+
+        observer = patch.object(self.agent, "_get_observation", side_effect=record_observation)
+        observer.start()
+        self.addCleanup(observer.stop)
 
     def test_complete_frames_command_history_and_depth_stride(self):
         frames, depths, commands = [], [], []
@@ -99,7 +110,7 @@ class TestNavigationRuntime(unittest.TestCase):
             depths.append(tick / 50)
             commands.append(self.node.base_velocity_cmd.copy())
             target, _ = self.agent.step()
-            raw = self.session.inputs["observation"][0]
+            raw = self.raw_observation
             self.assertEqual(raw.shape, (depth_end + 930,))
             expected_commands = np.stack(
                 [commands[max(0, tick - age)] for age in range(self.command_frames - 1, -1, -1)]
@@ -127,7 +138,7 @@ class TestNavigationRuntime(unittest.TestCase):
         self.node.depth[:] = 2
         self.node.base_velocity_cmd[:] = [0.2, -0.1, 0.3]
         self.agent.step()
-        raw = self.session.inputs["observation"][0]
+        raw = self.raw_observation
         command_dim = 3 * self.command_frames
         depth_end = command_dim + 4608
         np.testing.assert_array_equal(
@@ -146,7 +157,7 @@ class TestNavigationRuntime(unittest.TestCase):
         self.node.base_velocity_cmd.fill(0)
         for zero_frames in range(1, self.command_frames + 1):
             self.agent.step()
-            commands = self.session.inputs["observation"][0, : 3 * self.command_frames].reshape(-1, 3)
+            commands = self.raw_observation[: 3 * self.command_frames].reshape(-1, 3)
             np.testing.assert_array_equal(commands[-zero_frames:], 0)
             np.testing.assert_array_equal(commands[: self.command_frames - zero_frames, 0], 0.5)
 
@@ -158,17 +169,39 @@ class TestNavigationRuntime(unittest.TestCase):
         self.agent.command_frames = self.command_frames
 
     def test_mixed_onnx_shape_is_rejected(self):
-        wrong = Mock()
-        wrong.get_inputs.return_value = [types.SimpleNamespace(shape=[1, 5541 if self.command_frames == 8 else 5562])]
-        with patch.object(onnxruntime, "InferenceSession", return_value=wrong):
-            with self.assertRaisesRegex(ValueError, "Expected Navigation ONNX shapes"):
-                self.agent._load_models()
+        for name, shape in (
+            ("depth_encoder", [1, 8, 18, 31]),
+            ("actor", [1, 965 if self.command_frames == 8 else 986]),
+        ):
+            with self.subTest(model=name), patch.dict(self.agent.ort_sessions):
+                wrong = Mock()
+                wrong.get_inputs.return_value = [types.SimpleNamespace(shape=shape)]
+                sessions = [wrong, self.session] if name == "depth_encoder" else [self.encoder, wrong]
+                with patch.object(onnxruntime, "InferenceSession", side_effect=sessions):
+                    with self.assertRaisesRegex(ValueError, "Expected Navigation ONNX shapes"):
+                        self.agent._load_models()
 
     def test_exported_actions_match_original_checkpoint_fixtures(self):
-        fixtures = np.load(self.bundle / "exported/verification_inputs.npz")
-        for observation, expected in zip(fixtures["observations"], fixtures["actions"]):
-            actual = self.session.run(None, {"observation": observation[None]})[0][0]
-            np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
+        with np.load(self.bundle / "exported/verification_inputs.npz") as fixtures:
+            for observation, expected in zip(fixtures["observations"], fixtures["actions"]):
+                with patch.object(self.agent, "_get_observation", return_value=observation):
+                    self.agent.step()
+                np.testing.assert_allclose(self.agent.last_policy_action, expected, atol=1e-4, rtol=1e-4)
+
+    def test_normalization_precedes_encoder_and_actor_uses_latent_last(self):
+        self.agent.step()
+        with np.load(self.bundle / "exported/policy_normalizer.npz") as data:
+            normalized = (self.raw_observation[None] - data["mean"]) / (data["std"] + float(data["eps"]))
+        command_dim = 3 * self.command_frames
+        depth_end = command_dim + 4608
+        encoder_input = self.encoder.inputs[self.encoder.get_inputs()[0].name]
+        actor_input = self.session.inputs[self.session.get_inputs()[0].name]
+        self.assertEqual(encoder_input.dtype, np.float32)
+        self.assertEqual(actor_input.dtype, np.float32)
+        np.testing.assert_array_equal(encoder_input, normalized[:, command_dim:depth_end].reshape(1, 8, 18, 32))
+        np.testing.assert_array_equal(actor_input[:, :command_dim], normalized[:, :command_dim])
+        np.testing.assert_array_equal(actor_input[:, command_dim:-32], normalized[:, depth_end:])
+        np.testing.assert_array_equal(actor_input[:, -32:], self.encoder.outputs[0])
 
     def test_nonfinite_sensor_and_action_are_rejected(self):
         self.node.gyro[0] = np.nan

@@ -9,7 +9,7 @@
 | 任务 | 当前可用入口 | 运行位置 | 模型格式 |
 | --- | --- | --- | --- |
 | Parkour 跑酷 | `scripts/run_g1_parkour_mj.sh` → `scripts/g1_parkour.py` | 本仓库，G1 机器人端 | ONNX 部署包及配套配置 |
-| Navigation 单帧指令（原版） | `scripts/run_g1_navigation_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 含归一化的 ONNX 部署包 |
+| Navigation 单帧指令（原版） | `scripts/run_g1_navigation_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 分离 depth/actor ONNX 与归一化参数 |
 | Navigation 8 帧指令（新版） | `scripts/run_g1_navigation_cmdhist8_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 独立 cmdhist8 ONNX 部署包 |
 
 两种任务均有独立的机器人启动入口。Navigation 分别适配原单帧 `model_29000.pt` 和新版 8 帧指令历史 `model_30000.pt`，已完成离线验证，尚未进行真实机器人测试。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
@@ -106,7 +106,7 @@ bash scripts/run_g1_parkour_mj.sh --nodryrun
 
 ## Navigation：机器人端启动
 
-Navigation 的单帧版与 8 帧版各有独立部署包，均保留 10 帧完整本体观测和 8 帧深度图。单帧版原始观测为 5541 维、Actor 输入为 965 维；新版为 5562 / 986 维，速度指令按从旧到新堆叠 8 帧。ONNX 包含各自 checkpoint 保存的观测归一化参数，原单帧默认入口不变。
+Navigation 的单帧版与 8 帧版各有独立部署包，均保留 10 帧完整本体观测和 8 帧深度图。单帧版原始观测为 5541 维、Actor 输入为 965 维；新版为 5562 / 986 维，速度指令按从旧到新堆叠 8 帧。两版均使用分离的 depth/actor ONNX，以及各自 checkpoint 保存的外部观测归一化参数，原单帧默认入口不变。
 
 ### 1. 准备部署包
 
@@ -118,9 +118,16 @@ models/g1_navigation_2026-11-26_13-38-30_29000/
 │   ├── env.yaml
 │   └── agent.yaml
 └── exported/
-    ├── policy.onnx
-    └── metadata.json
+    ├── 0-depth_image.onnx
+    ├── actor.onnx
+    ├── actor.onnx.data
+    ├── policy_normalizer.npz
+    ├── metadata.json
+    ├── verification.json
+    └── verification_inputs.npz
 ```
+
+两版均先使用 `policy_normalizer.npz` 归一化完整观测，再运行深度编码器，最后将指令、本体历史、深度特征依次拼接送入 actor。`actor.onnx.data` 是 actor 的外部权重，下载与传输时必须保留在同一目录。
 
 ### 2. 默认 dry-run
 

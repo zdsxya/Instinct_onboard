@@ -1,7 +1,90 @@
 {
-  "format": "instinct_mj_navigation_v1",
+  "task_id": "Instinct-Navigation-SuperMimic-G1-v0",
   "checkpoint": "/home/aaa/InstinctMJ/logs/instinct_rl/g1_navigation_supermimic/2026-11-27_10-41-09_cmdhist8_proprio10_dr_mirror_amp27_scratch_1024env_30k_save1k/model_30000.pt",
   "checkpoint_sha256": "8ef51de7e10c1015ec05e70d18097def1320e23faf4d2866e0179fb083f44c58",
+  "obs_format": {
+    "policy": {
+      "velocity_commands": [
+        24
+      ],
+      "depth_image": [
+        8,
+        18,
+        32
+      ],
+      "proprio": [
+        930
+      ]
+    },
+    "critic": {
+      "proprio": [
+        93
+      ]
+    }
+  },
+  "num_actions": 29,
+  "num_rewards": 1,
+  "actor_input_segments": {
+    "velocity_commands": [
+      24
+    ],
+    "proprio": [
+      930
+    ],
+    "parallel_latent_0_depth_image": [
+      32
+    ]
+  },
+  "normalization": {
+    "file": "policy_normalizer.npz",
+    "formula": "(raw_obs - mean) / (std + eps)",
+    "apply_before_depth_encoder_and_actor": true
+  },
+  "onnx_io": {
+    "0-depth_image.onnx": {
+      "inputs": [
+        {
+          "name": "input",
+          "shape": [
+            1,
+            8,
+            18,
+            32
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "shape": [
+            1,
+            32
+          ]
+        }
+      ]
+    },
+    "actor.onnx": {
+      "inputs": [
+        {
+          "name": "input",
+          "shape": [
+            1,
+            986
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "shape": [
+            1,
+            29
+          ]
+        }
+      ]
+    }
+  },
+  "format": "instinct_mj_navigation_v2",
   "checkpoint_iteration": 30000,
   "training_env_sha256": "fd69fd2e94d4372c6153e37732aaffe4beaaf944dced64dd30643510c7eab4ac",
   "training_agent_sha256": "886613e0661e6fec0c05c2f3cfc7b529b29404bd6fd688f89760de068ef190fc",
@@ -63,7 +146,6 @@
     5,
     0
   ],
-  "normalization": "EmpiricalNormalization embedded before depth encoder and actor",
   "normalization_eps": 0.01,
   "verification": {
     "samples": 64,

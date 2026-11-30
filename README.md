@@ -83,7 +83,8 @@ This is the onboard code for Project Instinct. Dsgiend for supporting the infere
 
 ## Navigation deployment variants
 
-Both deployment bundles are tracked in Git and include normalization in ONNX.
+Both deployment bundles are tracked in Git and contain separate depth encoder and
+actor ONNX models, plus saved observation normalization in `policy_normalizer.npz`.
 
 | Variant | Default launcher | Raw input / actor input |
 | --- | --- | --- |
@@ -91,9 +92,9 @@ Both deployment bundles are tracked in Git and include normalization in ONNX.
 | Eight command frames, `model_30000.pt` | `bash scripts/run_g1_navigation_cmdhist8_mj.sh` | 5562 / 986 |
 
 Both launchers default to dry-run; real motor commands require `--nodryrun`.
-The original launcher and model are unchanged. The new bundle is stored separately
+The launchers retain their model directories. The eight-frame bundle is stored separately
 in `models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000`. Keep each bundle's
-configuration, metadata and ONNX together.
+configuration, metadata, normalizer, ONNX models and `actor.onnx.data` together.
 
 R1 selects zero-command mode; L1 enables joystick navigation. Zero-command mode
 uses the same policy and preserves history: the eight-frame variant takes eight
