@@ -1,0 +1,9 @@
+{
+  "checkpoint": "/home/aaa/InstinctMJ/logs/instinct_rl/g1_navigation_supermimic/2026-12-02/model_40000.pt",
+  "opsets": {
+    "depth": 15,
+    "actor": 12
+  },
+  "test_inputs": 16,
+  "max_action_abs_error": 1.52587890625e-05
+}

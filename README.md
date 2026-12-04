@@ -83,23 +83,27 @@ This is the onboard code for Project Instinct. Dsgiend for supporting the infere
 
 ## Navigation deployment variants
 
-Both deployment bundles are tracked in Git and contain separate depth encoder and
-actor ONNX models, plus saved observation normalization in `policy_normalizer.npz`.
+Navigation bundles contain separate depth encoder and actor ONNX models.
+The two earlier variants also use saved observation normalization in `policy_normalizer.npz`.
 
 | Variant | Default launcher | Raw input / actor input |
 | --- | --- | --- |
 | Original single command frame, `model_29000.pt` | `bash scripts/run_g1_navigation_mj.sh` | 5541 / 965 |
 | Eight command frames, `model_30000.pt` | `bash scripts/run_g1_navigation_cmdhist8_mj.sh` | 5562 / 986 |
+| SuperMimic term-wise eight-frame history, `2026-12-02/model_40000.pt` | `bash scripts/run_g1_navigation_supermimic_mj.sh` | 5376 / 896 |
 
-Both launchers default to dry-run; real motor commands require `--nodryrun`.
+All launchers default to dry-run; real motor commands require `--nodryrun`.
 The launchers retain their model directories. The eight-frame bundle is stored separately
 in `models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000`. Keep each bundle's
 configuration, metadata, normalizer, ONNX models and `actor.onnx.data` together.
+The new SuperMimic bundle is `models/g1_navigation_supermimic_2026-12-02_40000`:
+it stacks each observation term separately, scales angular velocity by 0.25 and
+joint velocity by 0.05, and uses 128 depth features without empirical normalization.
 
 R1 selects zero-command mode; L1 enables joystick navigation. Zero-command mode
 uses the same policy and preserves history: the eight-frame variant takes eight
 zero-command samples to replace the previous commands. **L2 or R2 stops motors
-and exits; L1+R1 is not an emergency stop in this entry point.** Both variants have
+and exits; L1+R1 is not an emergency stop in this entry point.** All variants have
 been checked offline, but have not been validated on a physical robot. See
 [Navigation deployment instructions](DEPLOY_NAVIGATION.md) for download, transfer,
 operation and export commands.

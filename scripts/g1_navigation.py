@@ -102,7 +102,7 @@ def main(args):
         node.policy = NavigationAgent(str(args.logdir), node)
         node.get_logger().info(
             f"Navigation bundle: {args.logdir}; command history: {node.policy.command_frames} frames; "
-            f"observation: {node.policy.observation_dim} values."
+            f"observation: {node.policy.observation_dim} values; actor input: {node.policy.actor_input_dim} values."
         )
         node.cold_start = ColdStartAgent(
             startup_step_size=args.startup_step_size,

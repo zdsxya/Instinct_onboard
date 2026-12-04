@@ -10,9 +10,10 @@
 | --- | --- | --- | --- |
 | Parkour 跑酷 | `scripts/run_g1_parkour_mj.sh` → `scripts/g1_parkour.py` | 本仓库，G1 机器人端 | ONNX 部署包及配套配置 |
 | Navigation 单帧指令（原版） | `scripts/run_g1_navigation_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 分离 depth/actor ONNX 与归一化参数 |
-| Navigation 8 帧指令（新版） | `scripts/run_g1_navigation_cmdhist8_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 独立 cmdhist8 ONNX 部署包 |
+| Navigation 8 帧指令（cmdhist8） | `scripts/run_g1_navigation_cmdhist8_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | 独立 cmdhist8 ONNX 部署包 |
+| Navigation SuperMimic（2026-12-02） | `scripts/run_g1_navigation_supermimic_mj.sh` → `scripts/g1_navigation.py` | 本仓库，G1 机器人端 | MoE、8 帧分项观测、固定尺度 |
 
-两种任务均有独立的机器人启动入口。Navigation 分别适配原单帧 `model_29000.pt` 和新版 8 帧指令历史 `model_30000.pt`，已完成离线验证，尚未进行真实机器人测试。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
+两种任务均有独立的机器人启动入口。Navigation 适配原单帧 `model_29000.pt`、cmdhist8 `model_30000.pt` 和 2026-12-02 SuperMimic `model_40000.pt`，已完成离线验证，尚未进行真实机器人测试。训练和 MuJoCo 仿真仍在 InstinctMJ 仓库中；克隆本仓库不会同时获得 InstinctMJ。
 
 ## 环境准备
 
@@ -105,6 +106,12 @@ bash scripts/run_g1_parkour_mj.sh --nodryrun
 默认未提供 `--standdir` 时，零速度指令模式仍由同一个 Parkour 策略运行，不是独立的站立模型。如需使用独立站立模型，可传入 `--standdir /实际路径/站立部署包`；它必须与 Parkour 模型使用相同的关节顺序。
 
 ## Navigation：机器人端启动
+
+2026-12-02 的 SuperMimic 模型使用 `bash scripts/run_g1_navigation_supermimic_mj.sh`（默认 dry-run），
+对应 `models/g1_navigation_supermimic_2026-12-02_40000/`。原始观测 / Actor 输入为 **5376 / 896** 维，
+各项单独堆叠 8 帧，角速度乘 0.25、关节速度乘 0.05，深度编码为 128 维，不使用经验归一化。
+完整观测表及重新打包命令见 [Navigation 部署说明](DEPLOY_NAVIGATION.md)。下文继续说明旧版单帧与 cmdhist8 包；
+三个入口共用 R1 零指令、L1 导航、L2/R2 急停操作。
 
 Navigation 的单帧版与 8 帧版各有独立部署包，均保留 10 帧完整本体观测和 8 帧深度图。单帧版原始观测为 5541 维、Actor 输入为 965 维；新版为 5562 / 986 维，速度指令按从旧到新堆叠 8 帧。两版均使用分离的 depth/actor ONNX，以及各自 checkpoint 保存的外部观测归一化参数，原单帧默认入口不变。
 

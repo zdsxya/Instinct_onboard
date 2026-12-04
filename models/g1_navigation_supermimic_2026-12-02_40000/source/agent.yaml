@@ -1,0 +1,135 @@
+buffer_steps: 512
+utd: 0.4
+warmup_steps: 64
+goal_frames: 0
+hist: 8
+wm_window: 8
+wm_batches: 10
+wm_batch: 512
+wm_failure_frac: 0.25
+wm_failure_horizon: 16
+wm_holdout_envs: 0.1
+wm_only_iters: 500
+latent_windows: 2048
+latent_weight: 1.0
+latent_recon_images: 512
+latent_recon_weight: 1.0
+fail_head: true
+fail_head_warmup_iters: 300
+fail_windows: 256
+fail_clip: 0.95
+fail_pos_weight: 1.0
+resume_init_new_heads: false
+horizon: 32
+pi_batch: 256
+gamma: 0.99
+lam: 0.95
+action_noise: 0.1
+critic_epochs: 5
+critic_minibatches: 4
+no_critic: false
+lr: 0.0002
+lr_decay_iters: 250000
+lr_final_ratio: 0.03
+amp: bf16
+compile: false
+compile_policy: false
+policy_autocast: false
+checkpoint_imagination: false
+render_robot: true
+heightmap_resolution: 0.05
+heightmap_cache_dir: ~/.cache/instinct_mj/supermimic_heightmaps
+seed: 42
+device: cuda:0
+max_iterations: 40000
+policy:
+  class_name: EncoderMoEActorCritic
+  init_noise_std: 1.0
+  actor_hidden_dims:
+  - 256
+  - 128
+  - 64
+  critic_hidden_dims:
+  - 256
+  - 128
+  - 64
+  activation: elu
+  num_moe_experts: 4
+  moe_gate_hidden_dims: []
+  encoder_configs:
+    depth_encoder:
+      class_name: Conv2dHeadModel
+      component_names:
+      - depth_image
+      output_size: 128
+      takeout_input_components: true
+      channels:
+      - 4
+      kernel_sizes:
+      - 3
+      strides:
+      - 1
+      hidden_sizes:
+      - 256
+      - 256
+      paddings:
+      - 1
+      nonlinearity: ReLU
+      use_maxpool: true
+  critic_encoder_configs:
+    depth_encoder:
+      class_name: Conv2dHeadModel
+      component_names:
+      - depth_image
+      output_size: 128
+      takeout_input_components: true
+      channels:
+      - 4
+      kernel_sizes:
+      - 3
+      strides:
+      - 1
+      hidden_sizes:
+      - 256
+      - 256
+      paddings:
+      - 1
+      nonlinearity: ReLU
+      use_maxpool: true
+normalizers: {}
+save_interval: 1000
+log_interval: 25
+experiment_name: g1_navigation_supermimic
+run_name: velocity_pillars_mild_amp
+resume: false
+load_checkpoint: model_.*.pt
+ckpt_manipulator_kwargs: {}
+policy_observation_group: policy
+critic_observation_group: critic
+depth_shape:
+- 8
+- 18
+- 32
+style_enabled: true
+style_reward_coef: 0.025
+style_reward_type: quad
+style_loss_func: MSELoss
+style_gradient_penalty_coef: 5.0
+style_weight_decay_coef: 0.0003
+style_logit_weight_decay_coef: 0.04
+style_discriminator_kwargs:
+  hidden_sizes:
+  - 1024
+  - 512
+  nonlinearity: ReLU
+style_optimizer_kwargs:
+  lr: 0.0001
+  betas:
+  - 0.9
+  - 0.999
+style_batch: 512
+style_minibatches: 2
+style_recent_steps: 48
+style_reference_steps: 100
+init_style_on_resume: false
+mirror_loss_coef: 0.1

@@ -188,7 +188,7 @@ class TestNavigationRuntime(unittest.TestCase):
                     self.agent.step()
                 np.testing.assert_allclose(self.agent.last_policy_action, expected, atol=1e-4, rtol=1e-4)
 
-    def test_normalization_precedes_encoder_and_actor_uses_latent_last(self):
+    def test_encoder_preprocessing_and_actor_uses_latent_last(self):
         self.agent.step()
         with np.load(self.bundle / "exported/policy_normalizer.npz") as data:
             normalized = (self.raw_observation[None] - data["mean"]) / (data["std"] + float(data["eps"]))
@@ -236,6 +236,114 @@ class TestNavigationRuntime(unittest.TestCase):
 class TestNavigationCommandHistory8Runtime(TestNavigationRuntime):
     bundle = ROOT / "models/g1_navigation_cmdhist8_2026-11-27_10-41-09_30000"
     command_frames = 8
+
+
+class TestNavigationSuperMimicRuntime(TestNavigationRuntime):
+    bundle = ROOT / "models/g1_navigation_supermimic_2026-12-02_40000"
+    command_frames = 8
+
+    def test_complete_frames_command_history_and_depth_stride(self):
+        frames, depths = [], []
+        joint_ids = np.arange(29, dtype=np.float32)
+        for tick in range(45):
+            self.node.base_velocity_cmd[:] = [tick / 100, -0.1, 0.3]
+            self.node.gravity[:] = [tick / 1000, -tick / 2000, -1]
+            self.node.gyro[:] = [tick / 10, -0.3, 0.1]
+            self.node.joint_pos_[:] = self.agent.default_joint_pos + joint_ids / 100 + tick / 1000
+            self.node.joint_vel_[:] = joint_ids / 10 + tick / 10
+            self.node.depth[:] = tick / 20
+            frames.append(
+                (
+                    self.node.gyro.copy() * 0.25,
+                    self.node.gravity.copy(),
+                    self.node.base_velocity_cmd.copy(),
+                    self.node.joint_pos_ - self.agent.default_joint_pos,
+                    (self.node.joint_vel_ - self.agent.default_joint_vel) * 0.05,
+                    self.agent.last_policy_action.copy(),
+                )
+            )
+            depths.append(tick / 50)
+            target, _ = self.agent.step()
+            self.assertEqual(self.raw_observation.shape, (5376,))
+            expected_terms = [
+                np.stack([frames[max(0, tick - age)][term] for age in range(7, -1, -1)]).flatten() for term in range(6)
+            ]
+            np.testing.assert_allclose(self.raw_observation[:768], np.concatenate(expected_terms), atol=1e-7)
+            selected = np.array([depths[max(0, tick - age)] for age in range(35, -1, -5)])
+            np.testing.assert_allclose(
+                self.raw_observation[768:].reshape(8, 18, 32),
+                np.broadcast_to(selected[:, None, None], (8, 18, 32)),
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(
+                target.position,
+                self.agent.default_joint_pos + self.session.outputs[0][0] * self.agent.action_terms[0].scale,
+                atol=1e-6,
+            )
+
+    def test_reset_backfills_complete_frame_and_clears_action(self):
+        self.agent.step()
+        self.agent.reset()
+        self.node.gyro[:] = [1, 2, 3]
+        self.node.depth[:] = 2
+        self.node.base_velocity_cmd[:] = [0.2, -0.1, 0.3]
+        self.agent.step()
+        raw = self.raw_observation
+        for start, stop, width in ((0, 24, 3), (24, 48, 3), (48, 72, 3), (72, 304, 29), (304, 536, 29), (536, 768, 29)):
+            history = raw[start:stop].reshape(8, width)
+            np.testing.assert_array_equal(history, np.broadcast_to(history[-1], history.shape))
+        np.testing.assert_array_equal(raw[:24].reshape(8, 3)[-1], [0.25, 0.5, 0.75])
+        np.testing.assert_array_equal(raw[48:72].reshape(8, 3)[-1], self.node.base_velocity_cmd)
+        np.testing.assert_array_equal(raw[536:768], 0)
+        np.testing.assert_allclose(raw[768:], 0.8, atol=1e-6)
+
+    def test_zero_command_replaces_history_one_tick_at_a_time(self):
+        self.node.base_velocity_cmd[:] = [0.5, 0, 0]
+        self.agent.step()
+        self.node.base_velocity_cmd.fill(0)
+        for zero_frames in range(1, 9):
+            self.agent.step()
+            commands = self.raw_observation[48:72].reshape(8, 3)
+            np.testing.assert_array_equal(commands[-zero_frames:], 0)
+            np.testing.assert_array_equal(commands[: 8 - zero_frames, 0], 0.5)
+
+    def test_encoder_preprocessing_and_actor_uses_latent_last(self):
+        self.agent.step()
+        self.assertIsNone(self.agent.normalizer)
+        encoder_input = self.encoder.inputs[self.encoder.get_inputs()[0].name]
+        actor_input = self.session.inputs[self.session.get_inputs()[0].name]
+        self.assertEqual(actor_input.shape, (1, 896))
+        self.assertEqual(encoder_input.dtype, np.float32)
+        self.assertEqual(actor_input.dtype, np.float32)
+        np.testing.assert_array_equal(encoder_input, self.raw_observation[768:].reshape(1, 8, 18, 32))
+        np.testing.assert_array_equal(actor_input[:, :768], self.raw_observation[None, :768])
+        np.testing.assert_array_equal(actor_input[:, 768:], self.encoder.outputs[0])
+
+    def test_changed_scale_history_and_term_order_are_rejected(self):
+        terms = self.agent.cfg["observations"]["policy"]
+        for name, update in (
+            ("base_ang_vel", {"scale": 1.0}),
+            ("joint_vel", {"scale": None}),
+            ("joint_pos", {"history_length": 10}),
+            ("actions", {"func": "joint_pos_rel"}),
+        ):
+            with self.subTest(term=name), patch.dict(terms[name], update):
+                with self.assertRaisesRegex(ValueError, "observation configuration"):
+                    self.agent._load_models()
+        reordered = {"projected_gravity": terms["projected_gravity"], **terms}
+        with patch.dict(self.agent.cfg["observations"], policy=reordered):
+            with self.assertRaisesRegex(ValueError, "term order"):
+                self.agent._load_models()
+
+    def test_previous_action_is_raw_and_joint_velocity_is_relative(self):
+        raw_action = np.linspace(-3, 3, 29, dtype=np.float32)
+        with patch.object(self.session, "run", return_value=[raw_action[None]]):
+            self.agent.step()
+        with patch.object(self.agent, "default_joint_vel", np.ones(29, dtype=np.float32)):
+            self.node.joint_vel_[:] = 3
+            self.agent.step()
+        np.testing.assert_array_equal(self.raw_observation[536:768].reshape(8, 29)[-1], raw_action)
+        np.testing.assert_allclose(self.raw_observation[304:536].reshape(8, 29)[-1], 0.1, atol=1e-7)
 
 
 class TestNavigationEntry(unittest.TestCase):

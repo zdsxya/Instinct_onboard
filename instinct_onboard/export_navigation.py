@@ -16,6 +16,7 @@ import torch
 import yaml
 from instinct_rl.modules import EmpiricalNormalization, EncoderActorCritic
 
+from instinct_onboard.navigation_observations import supermimic_observation_format
 from instinct_onboard.normalizer import Normalizer
 from instinct_onboard.robot_cfgs import G1_29Dof_TorsoBase_MJ
 
@@ -26,7 +27,7 @@ def sha256(path):
 
 
 class NavigationPolicy(torch.nn.Module):
-    """Keep the saved normalizer before the encoder, exactly as in training inference."""
+    """Apply the saved normalizer only when the training policy used one."""
 
     def __init__(self, policy, normalizer):
         super().__init__()
@@ -34,7 +35,9 @@ class NavigationPolicy(torch.nn.Module):
         self.normalizer = normalizer
 
     def forward(self, observation):
-        return self.policy.act_inference(self.normalizer(observation))
+        if self.normalizer is not None:
+            observation = self.normalizer(observation)
+        return self.policy.act_inference(observation)
 
 
 def load_policy(checkpoint):
@@ -42,6 +45,23 @@ def load_policy(checkpoint):
     env = yaml.safe_load((run / "params/env.yaml").read_text())
     agent = yaml.safe_load((run / "params/agent.yaml").read_text())
     terms = env["observations"]["policy"]["terms"]
+    policy_cfg = copy.deepcopy(agent["policy"])
+    policy_class = policy_cfg.pop("class_name")
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if policy_class == "EncoderMoEActorCritic":
+        from instinct_rl.modules import EncoderMoEActorCritic
+
+        if agent["normalizers"]:
+            raise ValueError("Navigation SuperMimic expects fixed scales without normalizers.")
+        formats = {
+            "policy": supermimic_observation_format(terms),
+            "critic": {"base_lin_vel": (24,), **supermimic_observation_format(terms)},
+        }
+        if list(env["observations"]["critic"]["terms"]) != list(formats["critic"]):
+            raise ValueError("Unexpected Navigation SuperMimic critic observation order.")
+        policy = EncoderMoEActorCritic(formats, 29, **policy_cfg)
+        policy.load_state_dict(state["model_state_dict"], strict=True)
+        return NavigationPolicy(policy, None).eval(), env, agent, state["iter"]
     if list(terms) != ["velocity_commands", "depth_image", "proprio"]:
         raise ValueError("Expected Navigation observation order: command, depth, proprio.")
     command_frames = terms["velocity_commands"]["history_length"] or 1
@@ -51,14 +71,12 @@ def load_policy(checkpoint):
         raise ValueError("Expected Navigation proprioception.")
     if any(terms[name]["scale"] is not None or terms[name]["clip"] is not None for name in terms):
         raise ValueError("Unexpected observation scaling/clipping; verify the deployment contract first.")
-    policy_cfg = copy.deepcopy(agent["policy"])
-    if policy_cfg.pop("class_name") != "EncoderActorCritic":
+    if policy_class != "EncoderActorCritic":
         raise ValueError("Expected Navigation EncoderActorCritic.")
     formats = {
         "policy": {"velocity_commands": (3 * command_frames,), "depth_image": (8, 18, 32), "proprio": (930,)},
         "critic": {"proprio": (93,)},
     }
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     policy = EncoderActorCritic(formats, 29, **policy_cfg)
     policy.load_state_dict(state["model_state_dict"], strict=True)
     norm_cfg = copy.deepcopy(agent["normalizers"]["policy"])
@@ -139,38 +157,42 @@ def build_configuration(env, robot_mjcf):
     }, joints
 
 
-def verify_export(model, exported, command_frames):
-    """Compare ONNX against the original normalized PyTorch inference on raw observations."""
-    for filename in ("0-depth_image.onnx", "actor.onnx"):
+def verify_export(model, exported, encoder_filename):
+    """Compare split ONNX against checkpoint inference with the saved observation preprocessing."""
+    for filename in (encoder_filename, "actor.onnx"):
         onnx.checker.check_model(str(exported / filename))
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     encoder = ort.InferenceSession(
-        str(exported / "0-depth_image.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
+        str(exported / encoder_filename), sess_options=options, providers=["CPUExecutionProvider"]
     )
     actor = ort.InferenceSession(str(exported / "actor.onnx"), sess_options=options, providers=["CPUExecutionProvider"])
-    normalizer = Normalizer(load_path=str(exported / "policy_normalizer.npz"))
+    normalizer = Normalizer(load_path=str(exported / "policy_normalizer.npz")) if model.normalizer is not None else None
     rng = np.random.default_rng(29000)
-    command_dim = 3 * command_frames
-    depth_end = command_dim + 4608
-    observation_dim = depth_end + 930
+    slices, observation_dim = {}, 0
+    for name, shape in model.policy.obs_segments.items():
+        size = int(np.prod(shape))
+        slices[name] = slice(observation_dim, observation_dim + size)
+        observation_dim += size
+    depth = slices["depth_image"]
+    commands = slices["velocity_commands"]
+    command_frames = (commands.stop - commands.start) // 3
     observations, actions, max_error = [], [], 0.0
     with torch.inference_mode():
         for i in range(64):
             observation = rng.normal(0, 0.3, (1, observation_dim)).astype(np.float32)
-            observation[:, :command_dim] = rng.uniform([-0.5, -0.25, -1], [1, 0.25, 1], (command_frames, 3)).reshape(
-                1, -1
-            )
-            observation[:, command_dim:depth_end] = rng.uniform(0, 1, (1, 4608))
-            observation[:, depth_end:].reshape(1, 10, 93)[:, :, :3] = [0, 0, -1]
+            observation[:, commands] = rng.uniform([-0.5, -0.25, -1], [1, 0.25, 1], (command_frames, 3)).reshape(1, -1)
+            observation[:, depth] = rng.uniform(0, 1, (1, 4608))
+            if "proprio" in slices:
+                observation[:, slices["proprio"]].reshape(1, 10, 93)[:, :, :3] = [0, 0, -1]
+            else:
+                observation[:, slices["projected_gravity"]].reshape(1, 8, 3)[:] = [0, 0, -1]
             if i < 2:
-                observation[:, command_dim:depth_end] = i
+                observation[:, depth] = i
             expected = model(torch.from_numpy(observation)).numpy()
-            normalized = normalizer.normalize(observation)
-            latent = encoder.run(
-                None, {encoder.get_inputs()[0].name: normalized[:, command_dim:depth_end].reshape(1, 8, 18, 32)}
-            )[0]
-            actor_input = np.concatenate((normalized[:, :command_dim], normalized[:, depth_end:], latent), axis=1)
+            normalized = normalizer.normalize(observation) if normalizer is not None else observation
+            latent = encoder.run(None, {encoder.get_inputs()[0].name: normalized[:, depth].reshape(1, 8, 18, 32)})[0]
+            actor_input = np.concatenate((normalized[:, : depth.start], normalized[:, depth.stop :], latent), axis=1)
             actual = actor.run(None, {actor.get_inputs()[0].name: actor_input})[0]
             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
             max_error = max(max_error, float(np.max(np.abs(actual - expected))))
@@ -186,26 +208,34 @@ def export(checkpoint, output_dir, robot_mjcf, split_export_dir=None):
         raise ValueError("The output directory must be separate from the training run.")
     split_export_dir = (split_export_dir or checkpoint.parent / "exported").resolve()
     source_metadata = json.loads((split_export_dir / "metadata.json").read_text())
-    if source_metadata["checkpoint_sha256"] != sha256(checkpoint):
+    if "checkpoint_sha256" in source_metadata and source_metadata["checkpoint_sha256"] != sha256(checkpoint):
         raise ValueError("Split ONNX exports and checkpoint differ.")
     model, env, agent, iteration = load_policy(checkpoint)
+    supermimic = model.normalizer is None
+    formats = {name: list(shape) for name, shape in model.policy.obs_segments.items()}
+    if "obs_format" in source_metadata and list(source_metadata["obs_format"]["policy"].items()) != list(
+        formats.items()
+    ):
+        raise ValueError("Split ONNX observation layout differs from the checkpoint configuration.")
     command_frames = env["observations"]["policy"]["terms"]["velocity_commands"]["history_length"] or 1
-    observation_dim = 3 * command_frames + 4608 + 930
+    observation_dim = sum(int(np.prod(shape)) for shape in formats.values())
     config, joints = build_configuration(env, robot_mjcf)
     exported = output_dir / "exported"
     exported.mkdir(parents=True, exist_ok=True)
-    for filename in (
-        "0-depth_image.onnx",
-        "actor.onnx",
-        "actor.onnx.data",
-        "policy_normalizer.npz",
-        "verification.json",
-    ):
+    encoder_filename = "0-depth_encoder.onnx" if supermimic else "0-depth_image.onnx"
+    filenames = [encoder_filename, "actor.onnx", "verification.json"]
+    if not supermimic:
+        filenames.append("policy_normalizer.npz")
+    for filename in (encoder_filename + ".data", "actor.onnx.data"):
+        if (split_export_dir / filename).exists():
+            filenames.append(filename)
+    for filename in filenames:
         shutil.copy2(split_export_dir / filename, exported / filename)
-    verification = verify_export(model, exported, command_frames)
+    verification = verify_export(model, exported, encoder_filename)
+    actor_input_dim = observation_dim - 4608 + (128 if supermimic else 32)
     metadata = {
         **source_metadata,
-        "format": "instinct_mj_navigation_v2",
+        "format": "instinct_mj_navigation_v3" if supermimic else "instinct_mj_navigation_v2",
         "checkpoint": str(checkpoint),
         "checkpoint_sha256": sha256(checkpoint),
         "checkpoint_iteration": int(iteration),
@@ -214,15 +244,28 @@ def export(checkpoint, output_dir, robot_mjcf, split_export_dir=None):
         "robot_mjcf_sha256": sha256(robot_mjcf),
         "joint_names": joints,
         "raw_observation_dim": observation_dim,
-        "actor_input_dim": int(model.policy.actor[0].in_features),
+        "actor_input_dim": actor_input_dim,
         "command_frames": command_frames,
-        "proprio_frames": 10,
-        "proprio_frame_order": ["projected_gravity", "base_ang_vel", "joint_pos_rel", "joint_vel", "last_action"],
+        "proprio_frames": 8 if supermimic else 10,
         "depth_shape": [8, 18, 32],
         "depth_frame_offsets": [35, 30, 25, 20, 15, 10, 5, 0],
-        "normalization_eps": model.normalizer.eps,
         "verification": verification,
     }
+    if supermimic:
+        metadata.update(normalization=None, observation_layout="term_major", depth_latent_dim=128)
+        metadata["obs_format"] = {
+            "policy": formats,
+            "critic": {name: list(shape) for name, shape in model.policy.critic_obs_segments.items()},
+        }
+    else:
+        metadata["normalization_eps"] = model.normalizer.eps
+        metadata["proprio_frame_order"] = [
+            "projected_gravity",
+            "base_ang_vel",
+            "joint_pos_rel",
+            "joint_vel",
+            "last_action",
+        ]
     (exported / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     (exported / "policy.onnx").unlink(missing_ok=True)
     (output_dir / "params").mkdir(exist_ok=True)
